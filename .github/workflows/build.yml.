@@ -1,1 +1,38 @@
 
+name: NexPlay v0.01 - PS3 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar projeto
+        uses: actions/checkout@v4
+
+      - name: Instalar dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison flex \
+            gcc g++ libelf-dev make \
+            texinfo patch wget zlib1g-dev \
+            libtool-bin bzip2 pkg-config
+
+      - name: Preparar PS3DEV
+        run: |
+          git clone --depth 1 \
+            https://github.com/ps3dev/ps3dev.git ps3dev
+          echo "PS3DEV=$GITHUB_WORKSPACE/ps3dev" >> $GITHUB_ENV
+          echo "PSL1GHT=$GITHUB_WORKSPACE/ps3dev" >> $GITHUB_ENV
+
+      - name: Verificar ambiente
+        run: |
+          echo "Projeto NexPlay"
+          echo "Ambiente preparado"
+          echo "SDK completo ainda precisa ser instalado"
