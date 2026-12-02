@@ -1,127 +1,46 @@
-
-name: NexPlay - PS3 Build v0.02
+name: Build NexPlay PS3 PKG
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-
-permissions:
-  contents: read
-
-env:
-  NEXPLAY_VERSION: "0.02"
-  NEXPLAY_DEEPLAY_PERCENT: "70"
-  NEXPLAY_PS5_PERCENT: "10"
-  NEXPLAY_ORIGINAL_PERCENT: "20"
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+
+    # Imagem Docker com PS3DEV + PSL1GHT ja compilados.
+    container:
+      image: ps3dev/ps3dev:latest
 
     steps:
-      - name: Checkout NexPlay
+      - name: Baixar o codigo
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Mostrar ambiente
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y curl make file
+          echo "PS3DEV=$PS3DEV"
+          echo "PSL1GHT=$PSL1GHT"
+          ls -la "${PS3DEV:-/usr/local/ps3dev}" || true
+          which ppu-gcc || true
+          ppu-gcc --version | head -n 1 || true
 
-      - name: Validate design proportions
+      - name: Compilar e gerar o PKG
         run: |
-          set -euo pipefail
-          total=$((NEXPLAY_DEEPLAY_PERCENT + NEXPLAY_PS5_PERCENT + NEXPLAY_ORIGINAL_PERCENT))
-          echo "DeepPlay: 70%"
-          echo "PS5: 10%"
-          echo "NexPlay original: 20%"
-          test "$total" -eq 100
-
-      - name: Check project files
-        run: |
-          set -euo pipefail
-          test -s source/main.c
-          test -s Makefile
-          test -s ICON0.PNG
-
-      - name: Download PS3DEV
-        run: |
-          set -euo pipefail
-          URL="https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz"
-          curl -fL --retry 3 "$URL" -o ps3dev.tar.gz
-
-      - name: Verify SHA256
-        run: |
-          set -euo pipefail
-          echo "1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054  ps3dev.tar.gz" | sha256sum -c -
-
-      - name: Extract PS3DEV
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ps3dev"
-          tar -xzf ps3dev.tar.gz -C "$RUNNER_TEMP/ps3dev"
-
-      - name: Configure PS3DEV
-        run: |
-          set -euo pipefail
-          ROOT="$RUNNER_TEMP/ps3dev/ps3dev"
-          if [ ! -d "$ROOT" ]; then
-            ROOT="$RUNNER_TEMP/ps3dev"
-          fi
-
-          test -d "$ROOT/ppu/include"
-          test -d "$ROOT/ppu/lib"
-
-          echo "PS3DEV=$ROOT" >> "$GITHUB_ENV"
-          echo "PSL1GHT=$ROOT" >> "$GITHUB_ENV"
-          echo "$ROOT/bin" >> "$GITHUB_PATH"
-          echo "$ROOT/ppu/bin" >> "$GITHUB_PATH"
-          echo "$ROOT/spu/bin" >> "$GITHUB_PATH"
-
-      - name: Check PS3 tools
-        run: |
-          set -euo pipefail
-          command -v ppu-gcc
-          command -v make_self
-          command -v make_self_npdrm
-          command -v package_finalize
-          ppu-gcc --version
-
-      - name: Compile NexPlay ELF
-        run: |
-          set -euo pipefail
+          export PS3DEV="${PS3DEV:-/usr/local/ps3dev}"
+          export PSL1GHT="${PSL1GHT:-$PS3DEV}"
+          export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin"
           make clean
-          make all
-          test -s NexPlay.elf
-          file NexPlay.elf
-          ls -lh NexPlay.elf
+          make pkg
 
-      - name: Upload NexPlay ELF
+      - name: Listar arquivos gerados
+        run: ls -lh ./*.pkg ./*.self ./*.elf || true
+
+      - name: Enviar PKG como artefato
         uses: actions/upload-artifact@v4
         with:
-          name: NexPlay-v0.02-ELF
-          path: NexPlay.elf
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Generate NexPlay PKG
-        run: |
-          set -euo pipefail
-          make NexPlay.pkg
-          test -s NexPlay.gnpdrm.pkg
-          file NexPlay.gnpdrm.pkg
-          sha256sum NexPlay.gnpdrm.pkg > SHA256SUMS.txt
-          ls -lh NexPlay.gnpdrm.pkg SHA256SUMS.txt
-
-      - name: Upload NexPlay PKG
-        uses: actions/upload-artifact@v4
-        with:
-          name: NexPlay-v0.02-PKG
+          name: NexPlay-v0.03-PKG
           path: |
-            NexPlay.gnpdrm.pkg
-            SHA256SUMS.txt
+            ./*.pkg
           if-no-files-found: error
-          retention-days: 14
