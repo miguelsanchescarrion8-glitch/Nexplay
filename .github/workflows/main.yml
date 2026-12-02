@@ -1,5 +1,5 @@
 
-name: NexPlay - PS3DEV Setup
+name: NexPlay - PS3 Build
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  setup:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -27,20 +27,14 @@ jobs:
       - name: Download PS3DEV Linux x64
         run: |
           set -euo pipefail
-
           URL="https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz"
-
           curl -fL --retry 3 "$URL" -o ps3dev.tar.gz
-
-          echo "Download completed"
           ls -lh ps3dev.tar.gz
 
       - name: Verify SHA256
         run: |
           set -euo pipefail
-
           API="https://api.github.com/repos/ps3dev/ps3dev/releases/tags/nightly-2026-11-16"
-
           EXPECTED=$(curl -fsSL "$API" | jq -r '.assets[] | select(.name == "ps3dev-linux-X64.tar.gz") | .digest // empty')
 
           if [ -z "$EXPECTED" ]; then
@@ -54,20 +48,13 @@ jobs:
       - name: Extract PS3DEV
         run: |
           set -euo pipefail
-
           mkdir -p "$RUNNER_TEMP/ps3dev"
           tar -xzf ps3dev.tar.gz -C "$RUNNER_TEMP/ps3dev"
-
           echo "PS3DEV archive extracted"
 
-          find -L "$RUNNER_TEMP/ps3dev" \
-            \( -name ppu-gcc -o -name powerpc64-ps3-elf-gcc -o -name ppu_rules \) \
-            -print
-
-      - name: Configure PS3DEV environment
+      - name: Configure PS3DEV
         run: |
           set -euo pipefail
-
           ROOT="$RUNNER_TEMP/ps3dev/ps3dev"
 
           if [ ! -d "$ROOT" ]; then
@@ -80,39 +67,43 @@ jobs:
           echo "$ROOT/ppu/bin" >> "$GITHUB_PATH"
           echo "$ROOT/spu/bin" >> "$GITHUB_PATH"
 
-          echo "PS3DEV configured: $ROOT"
-
       - name: Check PPU compiler
         run: |
           set -euo pipefail
+          command -v ppu-gcc
+          ppu-gcc --version
 
-          echo "Checking compiler..."
-
-          if command -v ppu-gcc; then
-            ppu-gcc --version
-          elif command -v powerpc64-ps3-elf-gcc; then
-            powerpc64-ps3-elf-gcc --version
-          else
-            echo "Compiler not found"
-            exit 1
-          fi
-
-      - name: Check PS3 SDK files
+      - name: Check PS3 SDK
         run: |
           set -euo pipefail
-
-          ROOT="$PS3DEV"
-
-          echo "Checking PSL1GHT headers..."
-          test -d "$ROOT/ppu/include"
-
-          echo "Checking PSL1GHT libraries..."
-          test -d "$ROOT/ppu/lib"
-
-          echo "Checking package tools..."
+          test -d "$PSL1GHT/ppu/include"
+          test -d "$PSL1GHT/ppu/lib"
           command -v make_self
           command -v package_finalize
           command -v pkg
           command -v sfo
-
           echo "PS3 SDK checks completed!"
+
+      - name: Compile NexPlay ELF
+        run: |
+          set -euo pipefail
+
+          echo "Checking source files..."
+          test -f source/main.c
+          test -f Makefile
+
+          echo "Starting compilation..."
+          make clean
+          make all
+
+          echo "Checking generated ELF..."
+          test -s NexPlay.elf
+          file NexPlay.elf
+          ls -lh NexPlay.elf
+
+      - name: Upload NexPlay ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexPlay-v0.01-ELF
+          path: NexPlay.elf
+          if-no-files-found: error
