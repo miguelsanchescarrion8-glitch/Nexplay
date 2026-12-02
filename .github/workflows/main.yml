@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl jq make
+          sudo apt-get install -y curl jq make file
 
       - name: Download PS3DEV Linux x64
         run: |
@@ -79,6 +79,7 @@ jobs:
           test -d "$PSL1GHT/ppu/include"
           test -d "$PSL1GHT/ppu/lib"
           command -v make_self
+          command -v make_self_npdrm
           command -v package_finalize
           command -v pkg
           command -v sfo
@@ -87,16 +88,12 @@ jobs:
       - name: Compile NexPlay ELF
         run: |
           set -euo pipefail
-
-          echo "Checking source files..."
           test -f source/main.c
           test -f Makefile
 
-          echo "Starting compilation..."
           make clean
           make all
 
-          echo "Checking generated ELF..."
           test -s NexPlay.elf
           file NexPlay.elf
           ls -lh NexPlay.elf
@@ -106,4 +103,23 @@ jobs:
         with:
           name: NexPlay-v0.01-ELF
           path: NexPlay.elf
+          if-no-files-found: error
+
+      - name: Generate NexPlay PKG
+        run: |
+          set -euo pipefail
+
+          echo "Generating NexPlay SELF and PKG..."
+          make NexPlay.pkg
+
+          echo "Checking generated PKG..."
+          test -s NexPlay.pkg
+          file NexPlay.pkg
+          ls -lh NexPlay.pkg
+
+      - name: Upload NexPlay PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexPlay-v0.01-PKG
+          path: NexPlay.pkg
           if-no-files-found: error
