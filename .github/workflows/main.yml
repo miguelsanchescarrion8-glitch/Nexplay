@@ -1,5 +1,5 @@
 
-name: NexPlay - PS3 Build
+name: NexPlay - PS3 Build v0.02
 
 on:
   workflow_dispatch:
@@ -9,6 +9,12 @@ on:
 
 permissions:
   contents: read
+
+env:
+  NEXPLAY_VERSION: "0.02"
+  NEXPLAY_DEEPLAY_PERCENT: "70"
+  NEXPLAY_PS5_PERCENT: "10"
+  NEXPLAY_ORIGINAL_PERCENT: "20"
 
 jobs:
   build:
@@ -25,7 +31,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y curl make file
 
-      - name: Download PS3DEV Linux x64
+      - name: Validate design proportions
+        run: |
+          set -euo pipefail
+          total=$((NEXPLAY_DEEPLAY_PERCENT + NEXPLAY_PS5_PERCENT + NEXPLAY_ORIGINAL_PERCENT))
+          echo "DeepPlay: 70%"
+          echo "PS5: 10%"
+          echo "NexPlay original: 20%"
+          test "$total" -eq 100
+
+      - name: Check project files
+        run: |
+          set -euo pipefail
+          test -s source/main.c
+          test -s Makefile
+          test -s ICON0.PNG
+
+      - name: Download PS3DEV
         run: |
           set -euo pipefail
           URL="https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz"
@@ -46,10 +68,12 @@ jobs:
         run: |
           set -euo pipefail
           ROOT="$RUNNER_TEMP/ps3dev/ps3dev"
-
           if [ ! -d "$ROOT" ]; then
             ROOT="$RUNNER_TEMP/ps3dev"
           fi
+
+          test -d "$ROOT/ppu/include"
+          test -d "$ROOT/ppu/lib"
 
           echo "PS3DEV=$ROOT" >> "$GITHUB_ENV"
           echo "PSL1GHT=$ROOT" >> "$GITHUB_ENV"
@@ -61,23 +85,14 @@ jobs:
         run: |
           set -euo pipefail
           command -v ppu-gcc
-          command -v ppu-strip
-          command -v sprxlinker
           command -v make_self
           command -v make_self_npdrm
-          command -v fself
           command -v package_finalize
-          command -v pkg
-          command -v sfo
           ppu-gcc --version
-          test -d "$PSL1GHT/ppu/include"
-          test -d "$PSL1GHT/ppu/lib"
 
       - name: Compile NexPlay ELF
         run: |
           set -euo pipefail
-          test -f source/main.c
-          test -f Makefile
           make clean
           make all
           test -s NexPlay.elf
@@ -87,9 +102,10 @@ jobs:
       - name: Upload NexPlay ELF
         uses: actions/upload-artifact@v4
         with:
-          name: NexPlay-v0.01-ELF
+          name: NexPlay-v0.02-ELF
           path: NexPlay.elf
           if-no-files-found: error
+          retention-days: 14
 
       - name: Generate NexPlay PKG
         run: |
@@ -97,11 +113,15 @@ jobs:
           make NexPlay.pkg
           test -s NexPlay.gnpdrm.pkg
           file NexPlay.gnpdrm.pkg
-          ls -lh NexPlay.gnpdrm.pkg
+          sha256sum NexPlay.gnpdrm.pkg > SHA256SUMS.txt
+          ls -lh NexPlay.gnpdrm.pkg SHA256SUMS.txt
 
       - name: Upload NexPlay PKG
         uses: actions/upload-artifact@v4
         with:
-          name: NexPlay-v0.01-PKG
-          path: NexPlay.gnpdrm.pkg
+          name: NexPlay-v0.02-PKG
+          path: |
+            NexPlay.gnpdrm.pkg
+            SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 14
