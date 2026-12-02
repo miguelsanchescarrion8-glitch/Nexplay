@@ -6,17 +6,18 @@ TITLE := NexPlay v0.01
 APPID := NEXP00001
 CONTENTID := UP0001-$(APPID)_00-0000000000000000
 
-BUILD := build
-SOURCES := source
-INCLUDES := source
+OFILES := source/main.o
+
+CFLAGS := -I$(PS3DEV)/ppu/include -std=gnu99
+LDFLAGS :=
+
+BUILDDIR := build
 
 include $(PSL1GHT)/ppu_rules
 
-.PHONY: all pkg clean
+.PHONY: all clean
 
 all: $(TARGET).elf
 
-pkg: $(TARGET).pkg
-
 clean:
-	rm -rf $(BUILD) $(TARGET).elf $(TARGET).self $(TARGET).pkg
+	rm -rf $(BUILDDIR) $(TARGET).elf $(TARGET).self $(TARGET).pkg
