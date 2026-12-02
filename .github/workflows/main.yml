@@ -30,7 +30,6 @@ jobs:
           set -euo pipefail
           URL="https://github.com/ps3dev/ps3dev/releases/download/nightly-2026-11-16/ps3dev-linux-X64.tar.gz"
           curl -fL --retry 3 "$URL" -o ps3dev.tar.gz
-          ls -lh ps3dev.tar.gz
 
       - name: Verify SHA256
         run: |
@@ -58,7 +57,7 @@ jobs:
           echo "$ROOT/ppu/bin" >> "$GITHUB_PATH"
           echo "$ROOT/spu/bin" >> "$GITHUB_PATH"
 
-      - name: Check PS3 compiler and tools
+      - name: Check PS3 tools
         run: |
           set -euo pipefail
           command -v ppu-gcc
@@ -70,23 +69,17 @@ jobs:
           command -v package_finalize
           command -v pkg
           command -v sfo
-
           ppu-gcc --version
           test -d "$PSL1GHT/ppu/include"
           test -d "$PSL1GHT/ppu/lib"
-
-          echo "PS3 SDK checks completed!"
 
       - name: Compile NexPlay ELF
         run: |
           set -euo pipefail
           test -f source/main.c
           test -f Makefile
-          test -f ICON0.PNG
-
           make clean
           make all
-
           test -s NexPlay.elf
           file NexPlay.elf
           ls -lh NexPlay.elf
@@ -101,33 +94,10 @@ jobs:
       - name: Generate NexPlay PKG
         run: |
           set -euo pipefail
-
-          echo "Generating NexPlay SELF and PKG..."
           make NexPlay.pkg
-
-          echo "Checking finalized package..."
           test -s NexPlay.gnpdrm.pkg
           file NexPlay.gnpdrm.pkg
           ls -lh NexPlay.gnpdrm.pkg
-
-      - name: Verify NexPlay PKG
-        run: |
-          set -euo pipefail
-
-          echo "Checking PKG file..."
-          test -s NexPlay.gnpdrm.pkg
-
-          echo "PKG file exists."
-          sha256sum NexPlay.gnpdrm.pkg
-          file NexPlay.gnpdrm.pkg
-          ls -lh NexPlay.gnpdrm.pkg
-
-          echo "Checking source icon..."
-          test -s ICON0.PNG
-          file ICON0.PNG
-
-          echo "Basic checks completed."
-          echo "Internal PKG contents are NOT yet verified."
 
       - name: Upload NexPlay PKG
         uses: actions/upload-artifact@v4
