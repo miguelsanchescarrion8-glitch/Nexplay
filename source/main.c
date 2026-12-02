@@ -1,15 +1,16 @@
-
 /*
  * NEXPLAY v0.03
  * PS3 Homebrew - PSL1GHT
  *
- * Interface inspirada no DeepPlay 00.07 e PS5.
  * Base RSX preservada do NexPlay v0.02.
- *
- * Servicos:
- * - Xbox Cloud Gaming
- * - NVIDIA GeForce NOW
- * - YouTube
+ * Mudancas da v0.03:
+ *  - Entrada com deteccao de clique (sem repeticao descontrolada)
+ *    e repeticao controlada no D-PAD.
+ *  - Controle de flip corrigido (sem espera infinita).
+ *  - Um unico redesenho por mudanca (antes eram quatro).
+ *  - Layout da home corrigido (abas nao cobrem mais os cards).
+ *  - START abre opcoes, SELECT liga/desliga ajuda, L1/R1 trocam abas.
+ *  - Servicos de nuvem mostram "nao disponivel": ainda nao existem.
  *
  * Plataformas: PS3 HEN / CFW
  */
@@ -48,6 +49,20 @@
 
 #define HOME_ITEMS 4
 
+/* Botoes (mascara) */
+#define K_UP        0x0001
+#define K_DOWN      0x0002
+#define K_LEFT      0x0004
+#define K_RIGHT     0x0008
+#define K_CROSS     0x0010
+#define K_CIRCLE    0x0020
+#define K_TRIANGLE  0x0040
+#define K_START     0x0080
+#define K_SELECT    0x0100
+#define K_L1        0x0200
+#define K_R1        0x0400
+#define K_DPAD      (K_UP | K_DOWN | K_LEFT | K_RIGHT)
+
 typedef struct {
     u32 *pixels;
     u32 width;
@@ -75,12 +90,15 @@ typedef enum {
 typedef struct {
     NexPage page;
     NexPage previous_page;
+    int previous_selected;
     int selected;
     int tab;
+    int focus_tabs;
     int profile;
     int sound;
     int animations;
     int fps_priority;
+    int show_help;
 } NexState;
 
 static NexState app;
@@ -88,6 +106,8 @@ static NexState app;
 static volatile int exit_requested = 0;
 static volatile int xmb_open = 0;
 static volatile int redraw_requested = 0;
+
+static int flip_pending = 0;
 
 /* =====================================================
    FONTE
@@ -138,7 +158,7 @@ static void system_callback(u64 status, u64 param, void *userdata)
 }
 
 /* =====================================================
-   RSX - INICIALIZACAO DO V0.02
+   RSX - INICIALIZACAO DO V0.02 (PRESERVADA)
    ===================================================== */
 
 static void wait_rsx_idle(gcmContextData *context)
@@ -255,12 +275,21 @@ static int create_buffer(
     return 1;
 }
 
+/*
+ * Espera so se existe um flip pendente.
+ * (No v0.03 original esta espera ficava presa quando
+ * nao havia flip pendente.)
+ */
 static void wait_flip_complete(void)
 {
+    if (!flip_pending)
+        return;
+
     while (gcmGetFlipStatus() != 0)
         usleep(200);
 
     gcmResetFlipStatus();
+    flip_pending = 0;
 }
 
 static int flip_to(gcmContextData *context, u32 buffer_id)
@@ -270,6 +299,8 @@ static int flip_to(gcmContextData *context, u32 buffer_id)
 
     rsxFlushBuffer(context);
     gcmSetWaitFlip(context);
+
+    flip_pending = 1;
 
     return 1;
 }
@@ -414,6 +445,17 @@ static void centered(
     text(b, str, center_x - width / 2, y, scale, color);
 }
 
+/* Escala de texto padrao conforme a resolucao */
+static int ui_scale(NexBuffer *b)
+{
+    int s = (int)b->width / 280;
+
+    if (s < 3) s = 3;
+    if (s > 6) s = 6;
+
+    return s;
+}
+
 static void background(NexBuffer *b)
 {
     int w = b->width;
@@ -518,6 +560,45 @@ static void card(
              w/3, 3, CYAN);
 }
 
+/* Linha de lista (telas internas) */
+static void row_item(
+    NexBuffer *b,
+    int x,
+    int y,
+    int w,
+    int h,
+    const char *label,
+    int selected,
+    int scale)
+{
+    rect(b, x, y, w, h, selected ? SELECTED : PANEL);
+
+    border(b, x, y, w, h,
+           selected ? 4 : 2,
+           selected ? CYAN : LINE);
+
+    if (selected)
+        rect(b, x + 8, y + h/4, 6, h/2, CYAN);
+
+    text(b, label, x + w/30 + 12,
+         y + (h - 5 * scale) / 2, scale,
+         selected ? WHITE : MUTED);
+}
+
+static void draw_help(NexBuffer *b)
+{
+    int s = ui_scale(b) - 1;
+
+    if (s < 2)
+        s = 2;
+
+    if (!app.show_help)
+        return;
+
+    text(b, "X OK  O VOLTAR  START OPCOES  SELECT AJUDA",
+         b->width / 12, b->height * 9 / 10, s, MUTED);
+}
+
 /* =====================================================
    SPLASH
    ===================================================== */
@@ -581,112 +662,129 @@ static void draw_home(NexBuffer *b)
     int margin = w/14;
     int gap = w/45;
     int cardw = (w - 2*margin - 3*gap)/4;
-    int cardh = h/3;
-    int y = h*2/5;
-    int scale = w/350;
+    int cardh = h*3/10;
+    int cy = h*46/100;
+    int ty = h*36/100;
+    int s = ui_scale(b);
+    int tab_w = 6 * 4 * s;
     int i;
     const char **items;
-
-    if (scale < 3)
-        scale = 3;
 
     background(b);
     header(b, "SEU HUB DE JOGOS");
 
-    text(b, "JOGOS", margin, h/2-h/16,
-         scale, app.tab == 0 ? CYAN : MUTED);
+    /* Abas */
+    text(b, "JOGOS", margin, ty, s,
+         app.tab == 0 ? WHITE : MUTED);
+    text(b, "MIDIA", margin + w/8, ty, s,
+         app.tab == 1 ? WHITE : MUTED);
 
-    text(b, "MIDIA", margin+w/8, h/2-h/16,
-         scale, app.tab == 1 ? CYAN : MUTED);
+    rect(b, margin + (app.tab == 0 ? 0 : w/8),
+         ty + 5*s + 6, tab_w,
+         app.focus_tabs ? 5 : 3, CYAN);
 
     items = app.tab == 0 ? games : media;
 
     for (i = 0; i < HOME_ITEMS; ++i) {
         int x = margin + i*(cardw+gap);
 
-        card(b, x, y, cardw, cardh,
-             items[i], i == app.selected, i % 3);
+        card(b, x, cy, cardw, cardh,
+             items[i],
+             (!app.focus_tabs && i == app.selected),
+             i % 3);
     }
 
-    text(b, "PERFIL PRINCIPAL",
-         margin, h*4/5, 3, CYAN);
+    text(b, app.profile == 0 ? "PERFIL: PRINCIPAL"
+                             : "PERFIL: CONVIDADO",
+         margin, h*80/100, 3, CYAN);
 
-    text(b, "D-PAD NAVEGAR   X ABRIR",
-         margin, h*9/10, 3, MUTED);
-
-    text(b, "O VOLTAR   TRIANGULO MENU",
-         w/2, h*9/10, 3, MUTED);
+    draw_help(b);
 }
 
 /* =====================================================
    TELAS INTERNAS
    ===================================================== */
 
-static void draw_page(
+static void draw_list(
     NexBuffer *b,
     const char *title,
-    const char *first,
-    const char *second,
-    const char *description)
+    const char *const *labels,
+    int count,
+    const char *note)
 {
     int w = b->width;
     int h = b->height;
     int margin = w/12;
+    int ih = h/12;
+    int gap = h/60;
+    int y0 = h*38/100;
+    int s = ui_scale(b);
+    int i;
 
     background(b);
     header(b, title);
 
-    card(b, margin, h/2-h/9,
-         w*3/4, h/5,
-         first, app.selected == 0, 0);
+    for (i = 0; i < count; ++i) {
+        row_item(b, margin, y0 + i*(ih+gap),
+                 w - 2*margin, ih,
+                 labels[i], i == app.selected, s);
+    }
 
-    card(b, margin, h/2+h/10,
-         w*3/4, h/5,
-         second, app.selected == 1, 1);
+    text(b, note, margin, h*82/100, s, CYAN);
 
-    text(b, description,
-         margin, h*4/5, 3, CYAN);
-
-    text(b, "X CONFIRMAR   O VOLTAR",
-         margin, h*9/10, 3, MUTED);
+    draw_help(b);
 }
 
-static void draw_control(NexBuffer *b)
+static int item_count(void)
 {
-    background(b);
-    header(b, "CONTROL CENTER");
-
-    card(b, b->width/10, b->height/2,
-         b->width*4/5, b->height/7,
-         "SOM", app.selected == 0, 0);
-
-    card(b, b->width/10, b->height*2/3,
-         b->width*4/5, b->height/7,
-         "CONFIGURACOES", app.selected == 1, 1);
-
-    text(b, "O FECHAR",
-         b->width/10, b->height*9/10,
-         3, MUTED);
+    switch (app.page) {
+        case PAGE_SETTINGS: return 4;
+        case PAGE_CONTROL:  return 3;
+        case PAGE_HOME:     return HOME_ITEMS;
+        default:            return 2;
+    }
 }
 
 static void render_page(NexBuffer *b, int progress)
 {
+    static const char *const profile_items[] = {
+        "PERFIL PRINCIPAL", "CONVIDADO"
+    };
+    static const char *const welcome_items[] = {
+        "COMECAR", "VOLTAR"
+    };
+    static const char *const library_items[] = {
+        "MEUS JOGOS", "VOLTAR PARA HOME"
+    };
+    static const char *const collection_items[] = {
+        "FAVORITOS", "VOLTAR PARA HOME"
+    };
+    static const char *const xbox_items[] = {
+        "XBOX CLOUD GAMING - EM BREVE", "VOLTAR PARA HOME"
+    };
+    static const char *const geforce_items[] = {
+        "GEFORCE NOW - EM BREVE", "VOLTAR PARA HOME"
+    };
+    static const char *const youtube_items[] = {
+        "YOUTUBE - EM BREVE", "VOLTAR PARA HOME"
+    };
+
+    const char *labels[4];
+
     switch (app.page) {
         case PAGE_SPLASH:
             draw_splash(b, progress);
             break;
 
         case PAGE_PROFILE:
-            draw_page(b, "ESCOLHA SEU PERFIL",
-                      "PERFIL PRINCIPAL",
-                      "CONVIDADO",
+            draw_list(b, "ESCOLHA SEU PERFIL",
+                      profile_items, 2,
                       "X SELECIONAR PERFIL");
             break;
 
         case PAGE_WELCOME:
-            draw_page(b, "BEM VINDO AO NEXPLAY",
-                      "COMECAR",
-                      "VOLTAR",
+            draw_list(b, "BEM VINDO AO NEXPLAY",
+                      welcome_items, 2,
                       "SEU HUB DE ENTRETENIMENTO");
             break;
 
@@ -695,52 +793,55 @@ static void render_page(NexBuffer *b, int progress)
             break;
 
         case PAGE_LIBRARY:
-            draw_page(b, "BIBLIOTECA",
-                      "MEUS JOGOS",
-                      "VOLTAR PARA HOME",
-                      "SUA COLECAO");
+            draw_list(b, "BIBLIOTECA",
+                      library_items, 2,
+                      "AINDA SEM JOGOS NESTA VERSAO");
             break;
 
         case PAGE_COLLECTIONS:
-            draw_page(b, "COLECOES",
-                      "FAVORITOS",
-                      "TODOS OS JOGOS",
-                      "ORGANIZE SUA BIBLIOTECA");
+            draw_list(b, "COLECOES",
+                      collection_items, 2,
+                      "AINDA SEM COLECOES NESTA VERSAO");
             break;
 
         case PAGE_XBOX:
-            draw_page(b, "XBOX CLOUD GAMING",
-                      "ABRIR XBOX CLOUD",
-                      "VOLTAR PARA HOME",
-                      "ACESSO PELO NAVEGADOR");
+            draw_list(b, "XBOX CLOUD GAMING",
+                      xbox_items, 2,
+                      "SERVICO AINDA NAO DISPONIVEL");
             break;
 
         case PAGE_GEFORCE:
-            draw_page(b, "GEFORCE NOW",
-                      "ABRIR GEFORCE NOW",
-                      "VOLTAR PARA HOME",
-                      "ACESSO PELO NAVEGADOR");
+            draw_list(b, "GEFORCE NOW",
+                      geforce_items, 2,
+                      "SERVICO AINDA NAO DISPONIVEL");
             break;
 
         case PAGE_YOUTUBE:
-            draw_page(b, "YOUTUBE",
-                      "ABRIR YOUTUBE",
-                      "VOLTAR PARA MIDIA",
-                      "VIDEO E ENTRETENIMENTO");
+            draw_list(b, "YOUTUBE",
+                      youtube_items, 2,
+                      "SERVICO AINDA NAO DISPONIVEL");
             break;
 
         case PAGE_SETTINGS:
-            draw_page(b, "CONFIGURACOES",
-                      app.sound ? "SOM LIGADO" : "SOM DESLIGADO",
-                      app.animations ? "ANIMACOES LIGADAS" :
-                                       "ANIMACOES DESLIGADAS",
-                      app.fps_priority ?
-                      "PRIORIDADE DE DESEMPENHO ATIVA" :
-                      "PRIORIDADE DE DESEMPENHO DESATIVADA");
+            labels[0] = app.sound ? "SOM: LIGADO"
+                                  : "SOM: DESLIGADO";
+            labels[1] = app.animations ? "ANIMACOES: LIGADAS"
+                                       : "ANIMACOES: DESLIGADAS";
+            labels[2] = app.fps_priority ?
+                        "PRIORIDADE DE DESEMPENHO: ATIVA" :
+                        "PRIORIDADE DE DESEMPENHO: DESATIVADA";
+            labels[3] = "VOLTAR PARA HOME";
+            draw_list(b, "CONFIGURACOES", labels, 4,
+                      "SOM E ANIMACOES AINDA NAO IMPLEMENTADOS");
             break;
 
         case PAGE_CONTROL:
-            draw_control(b);
+            labels[0] = app.sound ? "SOM: LIGADO"
+                                  : "SOM: DESLIGADO";
+            labels[1] = "CONFIGURACOES";
+            labels[2] = "SAIR DO NEXPLAY";
+            draw_list(b, "CENTRO DE CONTROLE", labels, 3,
+                      "START OU O PARA FECHAR");
             break;
 
         default:
@@ -753,7 +854,7 @@ static void render_page(NexBuffer *b, int progress)
    DOUBLE BUFFER
    ===================================================== */
 
-static void render_both(
+static void render_frame(
     gcmContextData *context,
     NexBuffer buffers[FRAMEBUFFER_COUNT],
     int *front,
@@ -765,14 +866,8 @@ static void render_both(
 
     render_page(&buffers[back], progress);
 
-    if (!flip_to(context, (u32)back))
-        return;
-
-    *front = back;
-
-    wait_flip_complete();
-
-    render_page(&buffers[1-*front], progress);
+    if (flip_to(context, (u32)back))
+        *front = back;
 }
 
 /* =====================================================
@@ -783,6 +878,7 @@ static void home(void)
 {
     app.page = PAGE_HOME;
     app.selected = 0;
+    app.focus_tabs = 0;
 }
 
 static void open_selected(void)
@@ -795,11 +891,21 @@ static void open_selected(void)
     }
 
     if (app.page == PAGE_WELCOME) {
-        home();
+        if (app.selected == 0)
+            home();
+        else {
+            app.page = PAGE_PROFILE;
+            app.selected = 0;
+        }
         return;
     }
 
     if (app.page == PAGE_HOME) {
+        if (app.focus_tabs) {
+            app.focus_tabs = 0;
+            return;
+        }
+
         if (app.tab == 0) {
             switch (app.selected) {
                 case 0: app.page = PAGE_XBOX; break;
@@ -821,12 +927,14 @@ static void open_selected(void)
     }
 
     if (app.page == PAGE_CONTROL) {
-        if (app.selected == 1)
-            app.page = PAGE_SETTINGS;
-        else
+        if (app.selected == 0) {
             app.sound = !app.sound;
-
-        app.selected = 0;
+        } else if (app.selected == 1) {
+            app.page = PAGE_SETTINGS;
+            app.selected = 0;
+        } else {
+            exit_requested = 1;
+        }
         return;
     }
 
@@ -835,47 +943,127 @@ static void open_selected(void)
             app.sound = !app.sound;
         else if (app.selected == 1)
             app.animations = !app.animations;
-        else
+        else if (app.selected == 2)
             app.fps_priority = !app.fps_priority;
-
+        else
+            home();
         return;
     }
 
-    if (app.page == PAGE_XBOX ||
-        app.page == PAGE_GEFORCE ||
-        app.page == PAGE_YOUTUBE) {
-        /* Abertura externa ainda nao integrada. */
-        return;
-    }
-
-    home();
+    /* Telas de servico/biblioteca/colecoes:
+       item 0 ainda nao faz nada, item 1 volta. */
+    if (app.selected == 1)
+        home();
 }
 
 static void go_back(void)
 {
+    switch (app.page) {
+        case PAGE_SPLASH:
+            break;
+
+        case PAGE_CONTROL:
+            app.page = app.previous_page;
+            app.selected = app.previous_selected;
+            break;
+
+        case PAGE_HOME:
+            app.tab = 0;
+            app.selected = 0;
+            app.focus_tabs = 0;
+            break;
+
+        default:
+            home();
+            break;
+    }
+}
+
+static void toggle_options(void)
+{
+    if (app.page == PAGE_SPLASH)
+        return;
+
     if (app.page == PAGE_CONTROL) {
-        home();
+        go_back();
         return;
     }
 
-    if (app.page == PAGE_PROFILE ||
-        app.page == PAGE_WELCOME) {
-        home();
-        return;
-    }
-
-    if (app.page != PAGE_HOME)
-        home();
-    else
-        app.tab = 0;
-
+    app.previous_page = app.page;
+    app.previous_selected = app.selected;
+    app.page = PAGE_CONTROL;
     app.selected = 0;
 }
 
-static int poll_controller(void)
+static void move_selection(u32 pressed)
+{
+    int count = item_count();
+
+    if (app.page == PAGE_HOME) {
+        if (app.focus_tabs) {
+            if (pressed & K_LEFT)
+                app.tab = 0;
+            if (pressed & K_RIGHT)
+                app.tab = 1;
+            if (pressed & K_DOWN)
+                app.focus_tabs = 0;
+        } else {
+            if ((pressed & K_LEFT) && app.selected > 0)
+                app.selected--;
+            if ((pressed & K_RIGHT) && app.selected < count - 1)
+                app.selected++;
+            if (pressed & K_UP)
+                app.focus_tabs = 1;
+        }
+        return;
+    }
+
+    if ((pressed & K_UP) && app.selected > 0)
+        app.selected--;
+
+    if ((pressed & K_DOWN) && app.selected < count - 1)
+        app.selected++;
+}
+
+/* Retorna 1 se algo mudou e precisa redesenhar. */
+static int handle_input(u32 pressed)
+{
+    NexState before = app;
+
+    if (pressed & K_DPAD)
+        move_selection(pressed);
+
+    if (app.page == PAGE_HOME) {
+        if (pressed & K_L1)
+            app.tab = 0;
+        if (pressed & K_R1)
+            app.tab = 1;
+    }
+
+    if (pressed & K_CROSS)
+        open_selected();
+
+    if (pressed & K_CIRCLE)
+        go_back();
+
+    if (pressed & (K_START | K_TRIANGLE))
+        toggle_options();
+
+    if (pressed & K_SELECT)
+        app.show_help = !app.show_help;
+
+    return memcmp(&before, &app, sizeof(app)) != 0;
+}
+
+/* =====================================================
+   CONTROLE
+   ===================================================== */
+
+static u32 read_buttons(void)
 {
     padInfo info;
     padData data;
+    u32 now = 0;
 
     memset(&info, 0, sizeof(info));
     memset(&data, 0, sizeof(data));
@@ -886,74 +1074,45 @@ static int poll_controller(void)
     if (ioPadGetData(0, &data) != 0 || data.len == 0)
         return 0;
 
-    if (data.BTN_LEFT) {
-        if (app.page == PAGE_HOME)
-            app.selected = (app.selected + 3) % 4;
-        else
-            app.selected = (app.selected == 0) ? 1 : 0;
+    if (data.BTN_UP)       now |= K_UP;
+    if (data.BTN_DOWN)     now |= K_DOWN;
+    if (data.BTN_LEFT)     now |= K_LEFT;
+    if (data.BTN_RIGHT)    now |= K_RIGHT;
+    if (data.BTN_CROSS)    now |= K_CROSS;
+    if (data.BTN_CIRCLE)   now |= K_CIRCLE;
+    if (data.BTN_TRIANGLE) now |= K_TRIANGLE;
+    if (data.BTN_START)    now |= K_START;
+    if (data.BTN_SELECT)   now |= K_SELECT;
+    if (data.BTN_L1)       now |= K_L1;
+    if (data.BTN_R1)       now |= K_R1;
 
-        return 1;
+    return now;
+}
+
+/*
+ * Devolve so os botoes que acabaram de ser apertados.
+ * O D-PAD repete depois de ~0,3 s segurando.
+ */
+static u32 poll_buttons(void)
+{
+    static u32 prev = 0;
+    static int hold = 0;
+
+    u32 now = read_buttons();
+    u32 pressed = now & ~prev;
+
+    if ((now & K_DPAD) && (now & K_DPAD) == (prev & K_DPAD)) {
+        ++hold;
+
+        if (hold >= 20 && ((hold - 20) % 6) == 0)
+            pressed |= (now & K_DPAD);
+    } else {
+        hold = 0;
     }
 
-    if (data.BTN_RIGHT) {
-        if (app.page == PAGE_HOME)
-            app.selected = (app.selected + 1) % 4;
-        else
-            app.selected = (app.selected == 0) ? 1 : 0;
+    prev = now;
 
-        return 1;
-    }
-
-    if (data.BTN_UP) {
-        if (app.page == PAGE_HOME) {
-            app.tab = 0;
-            app.selected = 0;
-        } else {
-            app.selected = 0;
-        }
-
-        return 1;
-    }
-
-    if (data.BTN_DOWN) {
-        if (app.page == PAGE_HOME) {
-            app.tab = 1;
-            app.selected = 0;
-        } else {
-            app.selected = 1;
-        }
-
-        return 1;
-    }
-
-    if (data.BTN_CROSS) {
-        open_selected();
-        return 1;
-    }
-
-    if (data.BTN_CIRCLE) {
-        go_back();
-        return 1;
-    }
-
-    if (data.BTN_TRIANGLE) {
-        if (app.page != PAGE_CONTROL) {
-            app.previous_page = app.page;
-            app.page = PAGE_CONTROL;
-            app.selected = 0;
-        } else {
-            app.page = app.previous_page;
-        }
-
-        return 1;
-    }
-
-    if (data.BTN_START) {
-        exit_requested = 1;
-        return 1;
-    }
-
-    return 0;
+    return pressed;
 }
 
 /* =====================================================
@@ -982,11 +1141,14 @@ int main(void)
 
     app.page = PAGE_SPLASH;
     app.previous_page = PAGE_HOME;
+    app.previous_selected = 0;
     app.tab = 0;
+    app.focus_tabs = 0;
     app.profile = 0;
     app.sound = 1;
     app.animations = 1;
     app.fps_priority = 1;
+    app.show_help = 1;
 
     host_memory = memalign(1024 * 1024, HOST_SIZE);
 
@@ -1033,7 +1195,6 @@ int main(void)
     callback_registered = 1;
 
     draw_splash(&buffers[0], 0);
-    draw_splash(&buffers[1], 0);
 
     if (!flip_to(context, 0)) {
         result = 6;
@@ -1064,28 +1225,23 @@ int main(void)
                 app.selected = 0;
                 changed = 1;
             } else if ((boot_frame % 6) == 0) {
-                int progress = boot_frame * 100 / BOOT_FRAMES;
-
-                render_both(context, buffers,
-                            &front, progress);
+                render_frame(context, buffers, &front,
+                             boot_frame * 100 / BOOT_FRAMES);
             }
         } else {
-            changed = poll_controller();
+            u32 pressed = poll_buttons();
+
+            if (pressed)
+                changed = handle_input(pressed);
 
             if (redraw_requested) {
                 redraw_requested = 0;
                 changed = 1;
             }
-
-            if (changed) {
-                render_both(context, buffers,
-                            &front, 100);
-            }
         }
 
-        if (changed && app.page != PAGE_SPLASH) {
-            render_both(context, buffers, &front, 100);
-        }
+        if (changed)
+            render_frame(context, buffers, &front, 100);
 
         usleep(16667);
     }
@@ -1100,7 +1256,7 @@ cleanup:
 
     if (context != NULL) {
         if (flip_started)
-            gcmSetWaitFlip(context);
+            wait_flip_complete();
 
         destroy_buffer(&buffers[0]);
         destroy_buffer(&buffers[1]);
