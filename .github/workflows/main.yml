@@ -60,7 +60,6 @@ jobs:
 
           echo "PS3DEV archive extracted"
 
-          echo "Searching for compiler and SDK files:"
           find -L "$RUNNER_TEMP/ps3dev" \
             \( -name ppu-gcc -o -name powerpc64-ps3-elf-gcc -o -name ppu_rules \) \
             -print
@@ -85,6 +84,8 @@ jobs:
 
       - name: Check PPU compiler
         run: |
+          set -euo pipefail
+
           echo "Checking compiler..."
 
           if command -v ppu-gcc; then
@@ -92,9 +93,26 @@ jobs:
           elif command -v powerpc64-ps3-elf-gcc; then
             powerpc64-ps3-elf-gcc --version
           else
-            echo "Compiler not found in expected PATH."
-            echo "Checking extracted folders:"
-            find -L "$RUNNER_TEMP/ps3dev" -type f -name '*gcc*' -print | head -50
+            echo "Compiler not found"
+            exit 1
           fi
 
-          echo "Compiler check completed."
+      - name: Check PS3 SDK files
+        run: |
+          set -euo pipefail
+
+          ROOT="$PS3DEV"
+
+          echo "Checking PSL1GHT headers..."
+          test -d "$ROOT/ppu/include"
+
+          echo "Checking PSL1GHT libraries..."
+          test -d "$ROOT/ppu/lib"
+
+          echo "Checking package tools..."
+          command -v make_self
+          command -v package_finalize
+          command -v pkg
+          command -v sfo
+
+          echo "PS3 SDK checks completed!"
