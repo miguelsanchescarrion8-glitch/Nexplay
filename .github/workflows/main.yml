@@ -42,7 +42,6 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ps3dev"
           tar -xzf ps3dev.tar.gz -C "$RUNNER_TEMP/ps3dev"
-          echo "PS3DEV archive extracted"
 
       - name: Configure PS3DEV
         run: |
@@ -83,6 +82,7 @@ jobs:
           set -euo pipefail
           test -f source/main.c
           test -f Makefile
+          test -f ICON0.PNG
 
           make clean
           make all
@@ -109,6 +109,25 @@ jobs:
           test -s NexPlay.gnpdrm.pkg
           file NexPlay.gnpdrm.pkg
           ls -lh NexPlay.gnpdrm.pkg
+
+      - name: Verify NexPlay PKG
+        run: |
+          set -euo pipefail
+
+          echo "Checking PKG file..."
+          test -s NexPlay.gnpdrm.pkg
+
+          echo "PKG file exists."
+          sha256sum NexPlay.gnpdrm.pkg
+          file NexPlay.gnpdrm.pkg
+          ls -lh NexPlay.gnpdrm.pkg
+
+          echo "Checking source icon..."
+          test -s ICON0.PNG
+          file ICON0.PNG
+
+          echo "Basic checks completed."
+          echo "Internal PKG contents are NOT yet verified."
 
       - name: Upload NexPlay PKG
         uses: actions/upload-artifact@v4
