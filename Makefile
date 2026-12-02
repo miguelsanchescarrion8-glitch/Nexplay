@@ -2,9 +2,9 @@
 .SUFFIXES:
 
 TARGET := NexPlay
-TITLE := NexPlay v0.01
 APPID := NEXP00001
-CONTENTID := UP0001-$(APPID)_00-0000000000000000
+TITLE := NexPlay
+APP_VER := 00.01
 
 OFILES := source/main.o
 
@@ -21,4 +21,4 @@ all: $(TARGET).elf
 clean:
 	rm -f source/*.o
 	rm -rf build
-	rm -f $(TARGET).elf $(TARGET).self $(TARGET).pkg
+	rm -f $(TARGET).elf $(TARGET).self $(TARGET).pkg $(TARGET).gnpdrm.pkg
