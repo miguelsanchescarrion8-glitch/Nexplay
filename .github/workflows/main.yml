@@ -32,20 +32,37 @@ jobs:
           curl -fL --retry 3 "$URL" -o ps3dev.tar.gz
 
           echo "Download completed"
+          ls -lh ps3dev.tar.gz
 
       - name: Verify SHA256
         run: |
-          echo "4f357297eb68ed273e2019964ed1c4f33094415fb196d9cd8a65c1be9a442134  ps3dev.tar.gz" | sha256sum -c -
+          set -euo pipefail
+
+          API="https://api.github.com/repos/ps3dev/ps3dev/releases/tags/nightly-2026-11-16"
+
+          EXPECTED=$(curl -fsSL "$API" | jq -r '.assets[] | select(.name == "ps3dev-linux-X64.tar.gz") | .digest // empty')
+
+          if [ -z "$EXPECTED" ]; then
+            echo "Hash oficial não encontrado na API do GitHub"
+            exit 1
+          fi
+
+          EXPECTED="${EXPECTED#sha256:}"
+
+          echo "$EXPECTED  ps3dev.tar.gz" | sha256sum -c -
 
       - name: Extract PS3DEV
         run: |
+          set -euo pipefail
+
           mkdir -p "$RUNNER_TEMP/ps3dev"
+
           tar -xzf ps3dev.tar.gz -C "$RUNNER_TEMP/ps3dev"
 
           echo "PS3DEV archive extracted"
 
-          find "$RUNNER_TEMP/ps3dev" \
-            -type f -name ppu-gcc -print
+          echo "Procurando compilador PPU:"
+          find "$RUNNER_TEMP/ps3dev" -type f -name ppu-gcc -print
 
-          find "$RUNNER_TEMP/ps3dev" \
-            -type f -name ppu_rules -print
+          echo "Procurando regras PSL1GHT:"
+          find "$RUNNER_TEMP/ps3dev" -type f -name ppu_rules -print
