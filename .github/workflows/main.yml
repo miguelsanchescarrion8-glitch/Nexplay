@@ -1,0 +1,24 @@
+
+name: NexPlay PS3 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar NexPlay
+        uses: actions/checkout@v4
+
+      - name: Verificar arquivos
+        run: |
+          echo "Verificando projeto NexPlay"
+          test -f source/main.c
+          test -f Makefile
+          echo "Arquivos encontrados!"
+          echo "Projeto pronto para configurar o SDK PS3."
