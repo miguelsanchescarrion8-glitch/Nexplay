@@ -21,8 +21,9 @@ jobs:
 
       - name: Install dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y curl jq make file
+          sudo apt-get install -y curl make file
 
       - name: Download PS3DEV Linux x64
         run: |
@@ -34,16 +35,7 @@ jobs:
       - name: Verify SHA256
         run: |
           set -euo pipefail
-          API="https://api.github.com/repos/ps3dev/ps3dev/releases/tags/nightly-2026-11-16"
-          EXPECTED=$(curl -fsSL "$API" | jq -r '.assets[] | select(.name == "ps3dev-linux-X64.tar.gz") | .digest // empty')
-
-          if [ -z "$EXPECTED" ]; then
-            echo "Official SHA256 not found"
-            exit 1
-          fi
-
-          EXPECTED="${EXPECTED#sha256:}"
-          echo "$EXPECTED  ps3dev.tar.gz" | sha256sum -c -
+          echo "1d4a518cd0afc05dd75246d71ca016d8f8aa918ba3ec452ba92b865137afe054  ps3dev.tar.gz" | sha256sum -c -
 
       - name: Extract PS3DEV
         run: |
@@ -67,22 +59,23 @@ jobs:
           echo "$ROOT/ppu/bin" >> "$GITHUB_PATH"
           echo "$ROOT/spu/bin" >> "$GITHUB_PATH"
 
-      - name: Check PPU compiler
+      - name: Check PS3 compiler and tools
         run: |
           set -euo pipefail
           command -v ppu-gcc
-          ppu-gcc --version
-
-      - name: Check PS3 SDK
-        run: |
-          set -euo pipefail
-          test -d "$PSL1GHT/ppu/include"
-          test -d "$PSL1GHT/ppu/lib"
+          command -v ppu-strip
+          command -v sprxlinker
           command -v make_self
           command -v make_self_npdrm
+          command -v fself
           command -v package_finalize
           command -v pkg
           command -v sfo
+
+          ppu-gcc --version
+          test -d "$PSL1GHT/ppu/include"
+          test -d "$PSL1GHT/ppu/lib"
+
           echo "PS3 SDK checks completed!"
 
       - name: Compile NexPlay ELF
@@ -112,14 +105,14 @@ jobs:
           echo "Generating NexPlay SELF and PKG..."
           make NexPlay.pkg
 
-          echo "Checking generated PKG..."
-          test -s NexPlay.pkg
-          file NexPlay.pkg
-          ls -lh NexPlay.pkg
+          echo "Checking finalized package..."
+          test -s NexPlay.gnpdrm.pkg
+          file NexPlay.gnpdrm.pkg
+          ls -lh NexPlay.gnpdrm.pkg
 
       - name: Upload NexPlay PKG
         uses: actions/upload-artifact@v4
         with:
           name: NexPlay-v0.01-PKG
-          path: NexPlay.pkg
+          path: NexPlay.gnpdrm.pkg
           if-no-files-found: error
