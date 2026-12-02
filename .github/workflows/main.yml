@@ -1,5 +1,5 @@
 
-name: NexPlay PS3 Build
+name: NexPlay - PS3DEV Setup
 
 on:
   workflow_dispatch:
@@ -7,18 +7,91 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
-  verify:
+  setup-ps3dev:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Baixar NexPlay
+      - name: Checkout NexPlay
         uses: actions/checkout@v4
 
-      - name: Verificar arquivos
+      - name: Install Linux dependencies
         run: |
-          echo "Verificando projeto NexPlay"
-          test -f source/main.c
-          test -f Makefile
-          echo "Arquivos encontrados!"
-          echo "Projeto pronto para configurar o SDK PS3."
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf automake bison flex gcc \
+            g++ libelf-dev make texinfo \
+            libncurses5-dev patch python3 \
+            python-is-python3 subversion wget \
+            zlib1g-dev libtool libtool-bin \
+            bzip2 libgmp-dev pkg-config \
+            libssl-dev clang jq
+
+      - name: Download official PS3DEV release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fsSL \
+            https://api.github.com/repos/ps3dev/ps3dev/releases/latest \
+            -o release.json
+
+          URL=$(jq -r \
+            '[.assets[] | select(.name | test("ubuntu-latest\\.tar\\.gz$"))][0].browser_download_url // empty' \
+            release.json)
+
+          if [ -z "$URL" ]; then
+            echo "Ubuntu PS3DEV release not found."
+            jq -r '.assets[].name' release.json
+            exit 1
+          fi
+
+          curl -fL "$URL" -o ps3dev.tar.gz
+
+          mkdir -p "$RUNNER_TEMP/ps3dev"
+
+          FIRST=$(tar -tzf ps3dev.tar.gz | head -n 1)
+
+          if [[ "$FIRST" =~ ^[^/]+/$ ]]; then
+            tar -xzf ps3dev.tar.gz \
+              -C "$RUNNER_TEMP/ps3dev" \
+              --strip-components=1
+          else
+            tar -xzf ps3dev.tar.gz \
+              -C "$RUNNER_TEMP/ps3dev"
+          fi
+
+      - name: Configure PS3DEV
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$RUNNER_TEMP/ps3dev"
+
+          COMPILER=$(find "$ROOT" -type f \
+            -path '*/ppu/bin/ppu-gcc' -print -quit)
+
+          if [ -z "$COMPILER" ]; then
+            echo "ppu-gcc was not found."
+            exit 1
+          fi
+
+          PS3DEV="${COMPILER%/ppu/bin/ppu-gcc}"
+
+          echo "PS3DEV=$PS3DEV" >> "$GITHUB_ENV"
+          echo "PSL1GHT=$PS3DEV" >> "$GITHUB_ENV"
+
+          echo "$PS3DEV/bin" >> "$GITHUB_PATH"
+          echo "$PS3DEV/ppu/bin" >> "$GITHUB_PATH"
+          echo "$PS3DEV/spu/bin" >> "$GITHUB_PATH"
+
+      - name: Verify PS3 toolchain
+        run: |
+          set -e
+          ppu-gcc --version
+          test -f "$PSL1GHT/ppu_rules"
+          echo "PS3DEV and PSL1GHT detected successfully."
