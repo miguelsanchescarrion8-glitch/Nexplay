@@ -1,0 +1,70 @@
+
+name: Import GR33N source modules
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout NexPlay
+        uses: actions/checkout@v4
+
+      - name: Import source files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE="https://raw.githubusercontent.com/actuallyniaxx/GR33N/bb71f0cab3a5edd42492a4d2baef69e10d7a9963/source"
+
+          files=(
+            aud.c
+            auth.c
+            catalog.c
+            copy.c
+            decoder.c
+            dtls_timer.c
+            i18n.c
+            imgdec.c
+            input.c
+            link.c
+            net_tls.c
+            peer_log.c
+            ping.c
+            session.c
+            store.c
+            teredo.c
+            text.c
+            video.c
+            vjitter.c
+            webrtc.c
+            xcmsg.c
+          )
+
+          mkdir -p source
+
+          for file in "${files[@]}"; do
+            echo "Importando $file"
+            curl -fL "$BASE/$file" -o "source/$file"
+          done
+
+      - name: Save imported files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for file in aud.c auth.c catalog.c copy.c decoder.c dtls_timer.c i18n.c imgdec.c input.c link.c net_tls.c peer_log.c ping.c session.c store.c teredo.c text.c video.c vjitter.c webrtc.c xcmsg.c; do
+            git add "source/$file"
+          done
+
+          if git diff --cached --quiet; then
+            echo "Nenhuma alteração necessária."
+          else
+            git commit -m "Import GR33N source modules for NexPlay v0.04"
+            git push origin HEAD:main
+          fi
