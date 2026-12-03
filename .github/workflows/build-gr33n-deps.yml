@@ -1,25 +1,72 @@
-
-name: Build NexPlay dependencies
+name: Build NexPlay Dependencies
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  prepare:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
+
     steps:
-      - name: Checkout NexPlay
+      - name: Download NexPlay
         uses: actions/checkout@v4
 
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y git make gcc g++ autoconf automake libtool pkg-config patch wget
+          sudo apt-get install -y \
+            autoconf automake bison flex gcc libelf-dev make \
+            texinfo patch wget zlib1g-dev libtool-bin bzip2 \
+            pkg-config libssl-dev git curl
 
-      - name: Check PS3 toolchain
+      - name: Download PS3 toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "${PS3DEV:-}" ]; then
-            echo "PS3DEV toolchain is not configured."
-            echo "Dependency compilation cannot start yet."
-            exit 1
-          fi
+          TOOLCHAIN_URL=$(gh api repos/ps3dev/ps3toolchain/releases \
+            --jq 'map(select(.prerelease and (.draft | not)))
+            | sort_by(.published_at) | reverse | .[0].assets[]
+            | select(.name == "ps3dev-linux-X64.tar.gz")
+            | .browser_download_url')
+
+          test -n "$TOOLCHAIN_URL"
+          curl -fL "$TOOLCHAIN_URL" -o ps3dev.tar.gz
+          tar -xzf ps3dev.tar.gz -C .
+
+          test -x "$PWD/ps3dev/ppu/bin/ppu-gcc"
+
+          echo "PS3DEV=$PWD/ps3dev" >> "$GITHUB_ENV"
+          echo "PSL1GHT=$PWD/ps3dev" >> "$GITHUB_ENV"
+          echo "PATH=$PWD/ps3dev/bin:$PWD/ps3dev/ppu/bin:$PWD/ps3dev/spu/bin:$PATH" >> "$GITHUB_ENV"
+          echo "GR33N_DEPS=$HOME/.gr33n-deps" >> "$GITHUB_ENV"
+
+      - name: Build mbedTLS
+        run: sh deps/build-mbedtls.sh
+
+      - name: Build libSRTP
+        run: sh deps/build-libsrtp.sh
+
+      - name: Build usrsctp
+        run: sh deps/build-usrsctp.sh
+
+      - name: Build libpeer
+        run: sh deps/build-libpeer.sh
+
+      - name: Build Opus
+        run: sh deps/build-opus.sh
+
+      - name: Package dependencies
+        run: |
+          tar -czf gr33n-deps-ps3.tar.gz \
+            -C "$HOME" .gr33n-deps
+
+      - name: Upload compiled dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexPlay-PS3-Dependencies
+          path: gr33n-deps-ps3.tar.gz
+          if-no-files-found: error
