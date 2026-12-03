@@ -1,0 +1,97 @@
+
+name: Build NexPlay PKG
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout NexPlay
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo add-apt-repository universe -y || true
+          sudo apt-get update
+          sudo apt-get install -y git make curl python2.7 python3 texinfo bison flex
+          sudo ln -sf /usr/bin/python2.7 /usr/bin/python2
+          sudo ln -sf /usr/bin/python2.7 /usr/bin/python
+
+      - name: Install NVIDIA Cg Toolkit
+        run: |
+          curl -fL "https://developer.download.nvidia.com/cg/Cg_3.1/Cg-3.1_April2012_x86_64.tgz" | sudo tar -C / -xz
+          echo "/usr/lib64" | sudo tee /etc/ld.so.conf.d/cg.conf
+          sudo ldconfig
+          echo "LD_LIBRARY_PATH=/usr/lib64" >> "$GITHUB_ENV"
+
+      - name: Install PS3 toolchain
+        run: |
+          curl -fL "https://github.com/bucanero/ps3toolchain/releases/download/ubuntu-latest-fad3b5fb/ps3dev-ubuntu-latest-2020-08-31.tar.gz" | tar xz
+          echo "PS3DEV=$GITHUB_WORKSPACE/ps3dev" >> "$GITHUB_ENV"
+          echo "PSL1GHT=$GITHUB_WORKSPACE/ps3dev" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/ps3dev/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/ps3dev/ppu/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/ps3dev/spu/bin" >> "$GITHUB_PATH"
+          sed -i 's/newv/new/g' "$GITHUB_WORKSPACE/ps3dev/ppu/include/sys/atomic.h"
+
+      - name: Install pthread-emb
+        run: |
+          curl -fL https://github.com/bucanero/pthread-emb-ps3/tarball/master | tar xz
+          cd bucanero-pthread-emb-ps3-*/platform/psl1ght
+          make install
+          mkdir -p "$PS3DEV/ppu/include" "$PS3DEV/ppu/lib"
+          cp -R ../../include/* "$PS3DEV/ppu/include/"
+          cp libpthread.a "$PS3DEV/ppu/lib/"
+
+      - name: Update NexPlay Makefile and SFO
+        run: |
+          curl -fL "https://raw.githubusercontent.com/actuallyniaxx/GR33N/bb71f0cab3a5edd42492a4d2baef69e10d7a9963/Makefile" -o Makefile
+          sed -i 's/^TARGET[[:space:]]*:=.*/TARGET := NexPlay/' Makefile
+          sed -i 's/^TITLE[[:space:]]*:=.*/TITLE := NexPlay/' Makefile
+          sed -i 's/^APPID[[:space:]]*:=.*/APPID := NEXP00001/' Makefile
+
+          sed -i 's|<value name="TITLE"[^>]*>.*</value>|<value name="TITLE" type="string" size="128">NexPlay</value>|' sfo.xml
+          sed -i 's|<value name="TITLE_ID"[^>]*>.*</value>|<value name="TITLE_ID" type="string" size="16">NEXP00001</value>|' sfo.xml
+          sed -i 's|GR33N - homebrew libre|NexPlay baseado em GR33N - GPL-3.0|' sfo.xml
+
+          test -d pkgfiles
+          test -f sfo.xml
+          git add Makefile sfo.xml
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Build: configure NexPlay PS3 package"
+            git push
+          fi
+
+      - name: Build GR33N dependencies
+        run: |
+          chmod +x deps/*.sh
+          ./deps/build-mbedtls.sh
+          ./deps/build-libsrtp.sh
+          ./deps/build-usrsctp.sh
+          ./deps/build-libpeer.sh
+          ./deps/build-opus.sh
+
+      - name: Compile NexPlay PKG
+        run: |
+          make clean
+          make pkg
+          test -s NexPlay.pkg
+
+      - name: Upload NexPlay PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexPlay-PS3-PKG
+          path: |
+            NexPlay.pkg
+            NexPlay.self
+            NexPlay.gnpdrm.pkg
+          if-no-files-found: error
