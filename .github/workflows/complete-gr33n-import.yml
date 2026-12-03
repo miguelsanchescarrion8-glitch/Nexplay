@@ -1,0 +1,49 @@
+
+name: Complete NexPlay GR33N Import
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout NexPlay
+        uses: actions/checkout@v4
+
+      - name: Download exact GR33N version
+        run: |
+          git clone --recurse-submodules https://github.com/actuallyniaxx/GR33N.git /tmp/GR33N
+          git -C /tmp/GR33N checkout bb71f0cab3a5edd42492a4d2baef69e10d7a9963
+          git -C /tmp/GR33N submodule update --init --recursive
+
+      - name: Import missing files without overwriting NexPlay
+        run: |
+          set -euo pipefail
+
+          rsync -a --ignore-existing \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='Makefile' \
+            --exclude='README*' \
+            --exclude='LICENSE*' \
+            --exclude='CREDITS.md' \
+            /tmp/GR33N/ ./
+
+      - name: Commit imported files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Nenhum arquivo novo para importar."
+          else
+            git commit -m "Complete GR33N resources import for NexPlay v0.04"
+            git push origin HEAD:main
+          fi
