@@ -1,16 +1,19 @@
+
 name: Build NexPlay PS3 PKG
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
     container:
-      image: ps3dev/ps3dev:latest
+      image: hldtux/ps3dev:latest
 
     steps:
       - name: Baixar o codigo
@@ -25,30 +28,36 @@ jobs:
             elif command -v apk >/dev/null 2>&1; then
               apk add --no-cache python3
             else
-              echo "Python 3 nao encontrado e nao ha gerenciador de pacotes suportado."
+              echo "Python 3 nao encontrado"
               exit 1
             fi
           fi
+
           python3 apply_nexplay_v04.py
 
-      - name: Mostrar ambiente
+      - name: Mostrar ambiente PS3DEV
         run: |
           echo "PS3DEV=$PS3DEV"
           echo "PSL1GHT=$PSL1GHT"
+
           ls -la "${PS3DEV:-/usr/local/ps3dev}" || true
+
           which ppu-gcc || true
           ppu-gcc --version | head -n 1 || true
 
-      - name: Compilar e gerar o PKG
+      - name: Compilar NexPlay
         run: |
           export PS3DEV="${PS3DEV:-/usr/local/ps3dev}"
           export PSL1GHT="${PSL1GHT:-$PS3DEV}"
+
           export PATH="$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin"
+
           make clean
           make pkg
 
       - name: Listar arquivos gerados
-        run: ls -lh ./*.pkg ./*.self ./*.elf || true
+        run: |
+          ls -lh ./*.pkg ./*.self ./*.elf || true
 
       - name: Enviar PKG como artefato
         uses: actions/upload-artifact@v4
