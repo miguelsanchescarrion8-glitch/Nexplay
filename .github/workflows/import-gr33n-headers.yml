@@ -1,0 +1,51 @@
+
+name: Import GR33N headers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Import headers
+        run: |
+          set -euo pipefail
+
+          BASE="https://raw.githubusercontent.com/actuallyniaxx/GR33N/bb71f0cab3a5edd42492a4d2baef69e10d7a9963/include"
+
+          files=(
+            i18n.h
+            imgdec.h
+            link.h
+            net_tls.h
+            ping.h
+            session.h
+            store.h
+            teredo.h
+            text.h
+            vjitter.h
+            webrtc.h
+            xcmsg.h
+          )
+
+          mkdir -p include
+
+          for file in "${files[@]}"; do
+            echo "Importando $file"
+            curl -fL "$BASE/$file" -o "include/$file"
+          done
+
+      - name: Commit headers
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add include/
+          git commit -m "Import GR33N headers for NexPlay v0.04" || echo "Sem alterações"
+          git push origin HEAD:main
