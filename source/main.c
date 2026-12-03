@@ -1,1271 +1,1659 @@
-/*
- * NEXPLAY v0.03
- * PS3 Homebrew - PSL1GHT
+/* GR33N - cliente de streaming para PS3
  *
- * Base RSX preservada do NexPlay v0.02.
- * Mudancas da v0.03:
- *  - Entrada com deteccao de clique (sem repeticao descontrolada)
- *    e repeticao controlada no D-PAD.
- *  - Controle de flip corrigido (sem espera infinita).
- *  - Um unico redesenho por mudanca (antes eram quatro).
- *  - Layout da home corrigido (abas nao cobrem mais os cards).
- *  - START abre opcoes, SELECT liga/desliga ajuda, L1/R1 trocam abas.
- *  - Servicos de nuvem mostram "nao disponivel": ainda nao existem.
+ * Interfaz con pestanas, biblioteca y ajustes.
  *
- * Plataformas: PS3 HEN / CFW
+ *   Biblioteca  ->  X sobre un titulo  ->  pantalla completa
+ *                   SELECT + O para volver
+ *   Ajustes     ->  Debug: panel de estadisticas + VIDEO_DEBUG
+ *
+ * Titulos:
+ *   VIDEO_DEBUG  carta de ajuste local, sin red
+ *   H264_DEBUG   clip empotrado por cellVdec, con la tuberia llena
+ *   LOOP_TEST    el lazo completo contra el PC (aparece con el enlace UP)
  */
 
-#include <ppu-lv2.h>
-#include <sysutil/sysutil.h>
-#include <sysutil/video.h>
-#include <rsx/gcm_sys.h>
-#include <rsx/rsx.h>
-#include <io/pad.h>
-
-#include <malloc.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 #include <unistd.h>
 
-#define VERSION "V0.03"
-#define HOST_SIZE (1024 * 1024)
-#define COMMAND_BUFFER_SIZE (1024 * 1024)
-#define FRAMEBUFFER_COUNT 2
-#define BOOT_FRAMES 180
-#define RSX_LABEL_INDEX 255
+#include <ppu-types.h>
+#include <ppu-asm.h>
+#include <sys/process.h>
+#include <sys/systime.h>
+#include <sys/spu.h>
+#include <sysutil/sysutil.h>
 
-#define BG          0x00070D19
-#define BG_BOTTOM   0x00040A14
-#define PANEL       0x00101D31
-#define SELECTED    0x00152E4D
-#define BLUE        0x003B82F6
-#define CYAN        0x0046D9FF
-#define WHITE       0x00F3F7FF
-#define MUTED       0x008CA6C7
-#define DARK        0x00050B15
-#define LINE        0x00243B59
+#include "gr33n.h"
+#include "video.h"
+#include "input.h"
+#include "link.h"
+#include "decoder.h"
+#include "text.h"
+#include "ui.h"
+#include "copy.h"
+#include "store.h"
+#include "net_tls.h"
+#include "auth.h"
+#include "imgdec.h"
+#include "catalog.h"
+#include "session.h"
+#include "webrtc.h"
+#include "ping.h"
+#include "aud.h"
+#include "i18n.h"
 
-#define HOME_ITEMS 4
+/* Generada por el Makefile a partir de data/clip.h264 (bin2s). */
+#include "clip_h264.h"
 
-/* Botoes (mascara) */
-#define K_UP        0x0001
-#define K_DOWN      0x0002
-#define K_LEFT      0x0004
-#define K_RIGHT     0x0008
-#define K_CROSS     0x0010
-#define K_CIRCLE    0x0020
-#define K_TRIANGLE  0x0040
-#define K_START     0x0080
-#define K_SELECT    0x0100
-#define K_L1        0x0200
-#define K_R1        0x0400
-#define K_DPAD      (K_UP | K_DOWN | K_LEFT | K_RIGHT)
+SYS_PROCESS_PARAM(1001, 0x100000)
 
-typedef struct {
-    u32 *pixels;
-    u32 width;
-    u32 height;
-    u32 pitch;
-    u32 offset;
-    u32 id;
-    int allocated;
-} NexBuffer;
+#define E2E_WINDOW      120         /* muestras antes de refrescar min/max/avg */
+#define FRAME_STALE_US  500000ull   /* medio segundo sin frame -> patron */
+#define FRAME_WAIT_US   4000        /* techo de espera al frame del servidor */
 
-typedef enum {
-    PAGE_SPLASH,
-    PAGE_PROFILE,
-    PAGE_WELCOME,
-    PAGE_HOME,
-    PAGE_LIBRARY,
-    PAGE_COLLECTIONS,
-    PAGE_XBOX,
-    PAGE_GEFORCE,
-    PAGE_YOUTUBE,
-    PAGE_SETTINGS,
-    PAGE_CONTROL
-} NexPage;
+static volatile int running = 1;
+
+/* Buffer de una fila. Vive en memoria principal (cacheada): construir la
+ * fila aqui y volcarla de golpe es bastante mas rapido que escribir pixel
+ * a pixel en la superficie.
+ *
+ * Alineado a 128 para que copyBytes pueda tirar de la unidad vectorial:
+ * vec_ld ignora los cuatro bits bajos de la direccion, asi que un origen
+ * desalineado no es lento, es incorrecto - y copyBytes lo comprueba y se
+ * cae al camino escalar. Con esto no se cae. */
+static u32 rowbuf[GR33N_SURFACE_W] __attribute__((aligned(128)));
 
 typedef struct {
-    NexPage page;
-    NexPage previous_page;
-    int previous_selected;
-    int selected;
-    int tab;
-    int focus_tabs;
-    int profile;
-    int sound;
-    int animations;
-    int fps_priority;
-    int show_help;
-} NexState;
+	u32 last, avg, min, max;
+	int valid;
+} e2eStats;
 
-static NexState app;
-
-static volatile int exit_requested = 0;
-static volatile int xmb_open = 0;
-static volatile int redraw_requested = 0;
-
-static int flip_pending = 0;
-
-/* =====================================================
-   FONTE
-   ===================================================== */
-
-static const u8 FONT_3X5[36][5] = {
-    {7,5,7,5,5},{6,5,6,5,6},{7,4,4,4,7},
-    {6,5,5,5,6},{7,4,6,4,7},{7,4,6,4,4},
-    {7,4,5,5,7},{5,5,7,5,5},{7,2,2,2,7},
-    {1,1,1,5,7},{5,5,6,5,5},{4,4,4,4,7},
-    {5,7,7,5,5},{5,7,7,7,5},{7,5,5,5,7},
-    {7,5,7,4,4},{7,5,5,7,1},{6,5,6,5,5},
-    {7,4,7,1,7},{7,2,2,2,2},{5,5,5,5,7},
-    {5,5,5,5,2},{5,5,7,7,5},{5,5,2,5,5},
-    {5,5,2,2,2},{7,1,2,4,7},
-    {7,5,5,5,7},{2,6,2,2,7},{6,1,2,4,7},
-    {6,1,2,1,6},{5,5,7,1,1},{7,4,6,1,6},
-    {3,4,6,5,7},{7,1,2,2,2},{7,5,7,5,7},
-    {7,5,7,1,6}
-};
-
-/* =====================================================
-   SISTEMA
-   ===================================================== */
-
-static void system_callback(u64 status, u64 param, void *userdata)
+static u64 now_us(void)
 {
-    (void)param;
-    (void)userdata;
-
-    switch (status) {
-        case SYSUTIL_EXIT_GAME:
-            exit_requested = 1;
-            break;
-
-        case SYSUTIL_MENU_OPEN:
-            xmb_open = 1;
-            break;
-
-        case SYSUTIL_MENU_CLOSE:
-            xmb_open = 0;
-            redraw_requested = 1;
-            break;
-
-        default:
-            break;
-    }
+	u64 sec = 0, nsec = 0;
+	sysGetCurrentTime(&sec, &nsec);
+	return sec * 1000000ull + nsec / 1000ull;
 }
 
-/* =====================================================
-   RSX - INICIALIZACAO DO V0.02 (PRESERVADA)
-   ===================================================== */
+/* --------------------------------------------------------------------- */
+/* Cronometraje del frame por fases                                      */
+/*                                                                       */
+/* Se mide con el registro de timebase (__gettime), no con               */
+/* sysGetCurrentTime: aquel es una lectura de registro y este una llamada */
+/* al sistema. Cinco llamadas al sistema por frame para medir el frame    */
+/* seria medir el termometro.                                            */
+/*                                                                       */
+/* Existe porque una hipotesis mia sobre el rendimiento del menu resulto  */
+/* ser falsa y adivinar dos veces seguidas es un metodo, pero malo.       */
+/* --------------------------------------------------------------------- */
 
-static void wait_rsx_idle(gcmContextData *context)
+static u64 tb_hz = 79800000ull;   /* se pisa en main() con el valor real */
+
+typedef struct {
+	u64 surf, cont, hud, flip;   /* acumuladores en ticks */
+	u32 n;
+	u32 ms_surf, ms_cont, ms_hud, ms_flip;   /* medias en microsegundos */
+} phaseStats;
+
+static u32 tb_to_us(u64 ticks)
 {
-    u32 label_value = 1;
-
-    rsxSetWriteBackendLabel(context, RSX_LABEL_INDEX, label_value);
-    rsxSetWaitLabel(context, RSX_LABEL_INDEX, label_value);
-    rsxFlushBuffer(context);
-
-    ++label_value;
-
-    rsxSetWriteBackendLabel(context, RSX_LABEL_INDEX, label_value);
-    rsxFlushBuffer(context);
-
-    while (*(volatile u32 *)gcmGetLabelAddress(RSX_LABEL_INDEX)
-           != label_value) {
-        usleep(30);
-    }
+	return (u32)((ticks * 1000000ull) / tb_hz);
 }
 
-static gcmContextData *create_screen(
-    void *host_memory,
-    u32 host_size,
-    u16 *screen_width,
-    u16 *screen_height)
-{
-    gcmContextData *context = NULL;
-    videoState state;
-    videoConfiguration config;
-    videoResolution resolution;
-
-    if (rsxInit(&context, COMMAND_BUFFER_SIZE,
-                host_size, host_memory) != 0) {
-        return NULL;
-    }
-
-    if (context == NULL)
-        return NULL;
-
-    if (videoGetState(0, 0, &state) != 0 ||
-        state.state != VIDEO_STATE_ENABLED) {
-        goto fail;
-    }
-
-    if (videoGetResolution(state.displayMode.resolution,
-                           &resolution) != 0) {
-        goto fail;
-    }
-
-    memset(&config, 0, sizeof(config));
-
-    config.resolution = state.displayMode.resolution;
-    config.format = VIDEO_BUFFER_FORMAT_XRGB;
-    config.pitch = resolution.width * sizeof(u32);
-    config.aspect = state.displayMode.aspect;
-
-    wait_rsx_idle(context);
-
-    if (videoConfigure(0, &config, NULL, 0) != 0)
-        goto fail;
-
-    gcmSetFlipMode(GCM_FLIP_VSYNC);
-    gcmResetFlipStatus();
-
-    *screen_width = resolution.width;
-    *screen_height = resolution.height;
-
-    return context;
-
-fail:
-    rsxFinish(context, 0);
-    return NULL;
-}
-
-static int create_buffer(
-    NexBuffer *buffer,
-    u16 width,
-    u16 height,
-    u32 id)
-{
-    u32 bytes;
-
-    memset(buffer, 0, sizeof(*buffer));
-
-    buffer->width = width;
-    buffer->height = height;
-    buffer->pitch = (u32)width * sizeof(u32);
-    buffer->id = id;
-
-    bytes = buffer->pitch * (u32)height;
-
-    buffer->pixels = (u32 *)rsxMemalign(64, bytes);
-
-    if (buffer->pixels == NULL)
-        return 0;
-
-    buffer->allocated = 1;
-
-    if (rsxAddressToOffset(buffer->pixels,
-                          &buffer->offset) != 0) {
-        return 0;
-    }
-
-    if (gcmSetDisplayBuffer(
-            id,
-            buffer->offset,
-            buffer->pitch,
-            width,
-            height) != 0) {
-        return 0;
-    }
-
-    return 1;
-}
-
-/*
- * Espera so se existe um flip pendente.
- * (No v0.03 original esta espera ficava presa quando
- * nao havia flip pendente.)
+/* Cuanto cuesta escribir en la superficie, medido y no supuesto.
+ *
+ * El log de hardware dice que el contenido tarda 13 ms en escribir 3,7 MB
+ * (unos 280 MB/s) tanto con la superficie en VRAM como en memoria
+ * principal. Eso es lentisimo para RAM cacheada, asi que o la memoria no
+ * se comporta como cacheada, o el memcpy de newlib es malo. Estas tres
+ * medidas lo separan:
+ *
+ *   ram  : cacheada -> cacheada        (referencia del memcpy)
+ *   surf : cacheada -> superficie      (coste real del volcado)
+ *   loop : bucle de palabras -> superficie
  */
-static void wait_flip_complete(void)
+typedef struct {
+	u32 mb, ram, surf, loop, fast, fill, fillmc;
+} benchSet;
+
+/* Dos juegos de medidas de lo MISMO, tomadas en dos momentos distintos:
+ * una al arrancar, con la consola practicamente parada, y otra en pleno
+ * bucle de dibujo con el RSX trabajando.
+ *
+ * Existe porque los numeros del arranque y los del frame no cuadran: el
+ * banco de pruebas dice que fila+memcpy mueve 3,5 MB en 1,27 ms, pero el
+ * mismo codigo dentro del frame tardaba 10. Tengo hipotesis y ninguna me
+ * convence, asi que en vez de elegir la que mas me guste, mido las dos
+ * veces y que hable el log. */
+static benchSet bench1, bench2;
+static int bench2_done = 0;
+
+/* Contador PROPIO. La primera version usaba `frames`, que ya era el
+ * contador de fps y se pone a cero cada segundo: nunca llegaba a 300 y la
+ * segunda medida no se tomo jamas. Reutilizar una variable que ya tenia
+ * dueno es de las formas mas tontas de perder una prueba. */
+static u32 bench_frames = 0;
+
+static void bench_memory(gr33nSurface *s, benchSet *o)
 {
-    if (!flip_pending)
-        return;
+	u32 bytes = s->pitch * s->height;
+	u8 *src = (u8*)memalign(128, bytes);
+	u8 *dst = (u8*)memalign(128, bytes);
+	u64 t;
 
-    while (gcmGetFlipStatus() != 0)
-        usleep(200);
+	if (!src || !dst) {
+		/* Antes esto se rendia en silencio y el informe no salia, lo que
+		 * parecia que el codigo no se habia ejecutado. Un fallo mudo es
+		 * peor que un fallo. */
+		linkLog("!! banco de pruebas: sin memoria para 2 x %u KB",
+		        (unsigned)(bytes / 1024));
+		free(src);
+		free(dst);
+		return;
+	}
 
-    gcmResetFlipStatus();
-    flip_pending = 0;
+	memset(src, 0x5a, bytes);
+	memset(dst, 0, bytes);
+
+	t = __gettime();
+	memcpy(dst, src, bytes);
+	o->ram = tb_to_us(__gettime() - t);
+
+	t = __gettime();
+	memcpy(s->pixels, src, bytes);
+	o->surf = tb_to_us(__gettime() - t);
+
+	t = __gettime();
+	{
+		u32 i, n = bytes / 4;
+		u32 *p = s->pixels;
+		for (i = 0; i < n; i++) p[i] = 0;
+	}
+	o->loop = tb_to_us(__gettime() - t);
+
+	/* La rutina nueva midiendo exactamente lo mismo que bench_surf. Estan
+	 * las dos aqui a proposito: la comparacion tiene que salir del mismo
+	 * log, no de mi palabra contra la de la sesion anterior. */
+	t = __gettime();
+	copyBytes(s->pixels, src, bytes);
+	o->fast = tb_to_us(__gettime() - t);
+
+	/* Y el relleno, que es lo que de verdad hace la interfaz. Primero
+	 * como se hacia antes (montar fila + memcpy, dos escrituras por
+	 * pixel) y luego como se hace ahora. */
+	t = __gettime();
+	{
+		u32 y, w = s->width, stride = s->pitch / 4;
+		for (y = 0; y < s->height; y++)
+			memcpy(s->pixels + y * stride, src, (size_t)w * 4);
+	}
+	o->fillmc = tb_to_us(__gettime() - t);
+
+	t = __gettime();
+	{
+		u32 y, w = s->width, stride = s->pitch / 4;
+		for (y = 0; y < s->height; y++)
+			fillWords(s->pixels + y * stride, 0xff101418, w);
+	}
+	o->fill = tb_to_us(__gettime() - t);
+
+	o->mb = bytes;
+
+	free(src);
+	free(dst);
 }
 
-static int flip_to(gcmContextData *context, u32 buffer_id)
+/* Un solo sitio que sepa dar formato a un juego de medidas, para que las
+ * dos tomas sean comparables linea a linea. */
+static void bench_report(const char *cuando, const benchSet *o)
 {
-    if (gcmSetFlip(context, buffer_id) != 0)
-        return 0;
+	if (!o->mb) return;
 
-    rsxFlushBuffer(context);
-    gcmSetWaitFlip(context);
+	linkLog("=== [%s] copiar %u KB: memcpy ram->ram %u us (%u MB/s) | "
+	        "memcpy ram->superf %u us (%u MB/s) | bucle->superf %u us "
+	        "(%u MB/s) | copyBytes ram->superf %u us (%u MB/s) ===",
+	        cuando, (unsigned)(o->mb / 1024),
+	        (unsigned)o->ram,    (unsigned)(o->ram    ? o->mb / o->ram    : 0),
+	        (unsigned)o->surf,   (unsigned)(o->surf   ? o->mb / o->surf   : 0),
+	        (unsigned)o->loop,   (unsigned)(o->loop   ? o->mb / o->loop   : 0),
+	        (unsigned)o->fast,   (unsigned)(o->fast   ? o->mb / o->fast   : 0));
 
-    flip_pending = 1;
-
-    return 1;
+	linkLog("=== [%s] rellenar %u KB: fila+memcpy %u us (%u MB/s) | "
+	        "fillWords %u us (%u MB/s) ===",
+	        cuando, (unsigned)(o->mb / 1024),
+	        (unsigned)o->fillmc, (unsigned)(o->fillmc ? o->mb / o->fillmc : 0),
+	        (unsigned)o->fill,   (unsigned)(o->fill   ? o->mb / o->fill   : 0));
 }
 
-static void destroy_buffer(NexBuffer *buffer)
+static void phase_tick(phaseStats *p)
 {
-    if (buffer->allocated && buffer->pixels != NULL)
-        rsxFree(buffer->pixels);
+	if (++p->n < 30) return;
 
-    memset(buffer, 0, sizeof(*buffer));
+	p->ms_surf = tb_to_us(p->surf / p->n);
+	p->ms_cont = tb_to_us(p->cont / p->n);
+	p->ms_hud  = tb_to_us(p->hud  / p->n);
+	p->ms_flip = tb_to_us(p->flip / p->n);
+
+	p->surf = p->cont = p->hud = p->flip = 0;
+	p->n = 0;
 }
 
-/* =====================================================
-   DESENHO
-   ===================================================== */
+/* --------------------------------------------------------------------- */
+/* Callbacks del sistema                                                 */
+/* --------------------------------------------------------------------- */
 
-static void rect(
-    NexBuffer *b,
-    int x,
-    int y,
-    int w,
-    int h,
-    u32 color)
+static void sysutil_callback(u64 status, u64 param, void *usrdata)
 {
-    int row;
-    int col;
-    int x2;
-    int y2;
+	(void)param;
+	(void)usrdata;
 
-    if (w <= 0 || h <= 0)
-        return;
-
-    x2 = x + w;
-    y2 = y + h;
-
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-
-    if (x2 > (int)b->width)
-        x2 = (int)b->width;
-
-    if (y2 > (int)b->height)
-        y2 = (int)b->height;
-
-    if (x >= x2 || y >= y2)
-        return;
-
-    for (row = y; row < y2; ++row) {
-        u32 *line = b->pixels + row * b->width;
-
-        for (col = x; col < x2; ++col)
-            line[col] = color;
-    }
+	if (status == SYSUTIL_EXIT_GAME)
+		running = 0;
 }
 
-static void border(
-    NexBuffer *b,
-    int x,
-    int y,
-    int w,
-    int h,
-    int thickness,
-    u32 color)
+static void exit_callback(void)
 {
-    rect(b, x, y, w, thickness, color);
-    rect(b, x, y + h - thickness, w, thickness, color);
-    rect(b, x, y, thickness, h, color);
-    rect(b, x + w - thickness, y, thickness, h, color);
+	sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+	videoShutdown();
 }
 
-static u8 glyph(char c, int row)
-{
-    int index;
+/* --------------------------------------------------------------------- */
+/* VIDEO_DEBUG: la carta de ajuste                                       */
+/* --------------------------------------------------------------------- */
 
-    if (c >= 'a' && c <= 'z')
-        c = (char)(c - 'a' + 'A');
-
-    if (c >= 'A' && c <= 'Z') {
-        index = c - 'A';
-        return FONT_3X5[index][row];
-    }
-
-    if (c >= '0' && c <= '9') {
-        index = 26 + c - '0';
-        return FONT_3X5[index][row];
-    }
-
-    switch (c) {
-        case '.': return row == 4 ? 2 : 0;
-        case ':': return (row == 1 || row == 3) ? 2 : 0;
-        case '-': return row == 2 ? 7 : 0;
-        case '/': return (u8)(1U << (row < 3 ? 2-row : 0));
-        case '+': return row == 2 ? 7 :
-                         ((row == 1 || row == 3) ? 2 : 0);
-        default: return 0;
-    }
-}
-
-static void text(
-    NexBuffer *b,
-    const char *str,
-    int x,
-    int y,
-    int scale,
-    u32 color)
-{
-    int i, row, col;
-
-    if (scale < 1)
-        scale = 1;
-
-    for (i = 0; str[i] != '\0'; ++i) {
-        for (row = 0; row < 5; ++row) {
-            u8 bits = glyph(str[i], row);
-
-            for (col = 0; col < 3; ++col) {
-                if (bits & (1U << (2-col))) {
-                    rect(b,
-                        x + col * scale,
-                        y + row * scale,
-                        scale,
-                        scale,
-                        color);
-                }
-            }
-        }
-
-        x += 4 * scale;
-    }
-}
-
-static void centered(
-    NexBuffer *b,
-    const char *str,
-    int center_x,
-    int y,
-    int scale,
-    u32 color)
-{
-    int width = (int)strlen(str) * 4 * scale - scale;
-
-    text(b, str, center_x - width / 2, y, scale, color);
-}
-
-/* Escala de texto padrao conforme a resolucao */
-static int ui_scale(NexBuffer *b)
-{
-    int s = (int)b->width / 280;
-
-    if (s < 3) s = 3;
-    if (s > 6) s = 6;
-
-    return s;
-}
-
-static void background(NexBuffer *b)
-{
-    int w = b->width;
-    int h = b->height;
-
-    rect(b, 0, 0, w, h, BG);
-    rect(b, 0, h * 3 / 4, w, h / 4, BG_BOTTOM);
-
-    rect(b, 0, 0, w, 3, BLUE);
-    rect(b, 0, h - 3, w, 3, BLUE);
-
-    rect(b, w/12, h/3, w*10/12, 1, LINE);
-    rect(b, w/12, h*2/3, w*10/12, 1, LINE);
-}
-
-static void logo(NexBuffer *b, int x, int y, int size)
-{
-    int bar = size / 7;
-
-    if (bar < 3)
-        bar = 3;
-
-    rect(b, x, y, bar, size, CYAN);
-    rect(b, x + bar, y + size - bar,
-         size - 2*bar, bar, BLUE);
-    rect(b, x + size - bar, y, bar, size, CYAN);
-    rect(b, x + bar, y,
-         size - 2*bar, bar, BLUE);
-}
-
-static void header(NexBuffer *b, const char *subtitle)
-{
-    int w = b->width;
-    int h = b->height;
-    int scale = w / 300;
-
-    if (scale < 3) scale = 3;
-    if (scale > 5) scale = 5;
-
-    logo(b, w/14, h/12, h/14);
-
-    text(b, "NEXPLAY", w/14 + h/11,
-         h/12 + 2, scale, WHITE);
-
-    text(b, VERSION, w/14 + h/11,
-         h/12 + scale*6, 2, CYAN);
-
-    text(b, subtitle, w/14, h/4,
-         scale, MUTED);
-
-    rect(b, w/14, h/3, w*6/7, 2, LINE);
-}
-
-static void card(
-    NexBuffer *b,
-    int x,
-    int y,
-    int w,
-    int h,
-    const char *label,
-    int selected,
-    int icon)
-{
-    int ix = x + w/10;
-    int iy = y + h/5;
-    int is = h/5;
-
-    rect(b, x, y, w, h, selected ? SELECTED : PANEL);
-
-    border(b, x, y, w, h,
-           selected ? 4 : 2,
-           selected ? CYAN : LINE);
-
-    rect(b, ix, iy, is, is, DARK);
-    border(b, ix, iy, is, is, 2, BLUE);
-
-    if (icon == 0) {
-        rect(b, ix + is/5, iy + is/2,
-             is*3/5, is/7, CYAN);
-    } else if (icon == 1) {
-        rect(b, ix + is/5, iy + is/5,
-             is/5, is*3/5, CYAN);
-        rect(b, ix + is*2/5, iy + is/5,
-             is/5, is*3/5, BLUE);
-        rect(b, ix + is*3/5, iy + is/5,
-             is/5, is*3/5, CYAN);
-    } else {
-        rect(b, ix + is/5, iy + is/4,
-             is*3/5, is/8, CYAN);
-        rect(b, ix + is/5, iy + is/2,
-             is*3/5, is/8, BLUE);
-        rect(b, ix + is/5, iy + is*3/4,
-             is*3/5, is/8, CYAN);
-    }
-
-    text(b, label, x + w/10,
-         y + h*3/5, 3,
-         selected ? WHITE : MUTED);
-
-    if (selected)
-        rect(b, x + w/10, y + h - h/7,
-             w/3, 3, CYAN);
-}
-
-/* Linha de lista (telas internas) */
-static void row_item(
-    NexBuffer *b,
-    int x,
-    int y,
-    int w,
-    int h,
-    const char *label,
-    int selected,
-    int scale)
-{
-    rect(b, x, y, w, h, selected ? SELECTED : PANEL);
-
-    border(b, x, y, w, h,
-           selected ? 4 : 2,
-           selected ? CYAN : LINE);
-
-    if (selected)
-        rect(b, x + 8, y + h/4, 6, h/2, CYAN);
-
-    text(b, label, x + w/30 + 12,
-         y + (h - 5 * scale) / 2, scale,
-         selected ? WHITE : MUTED);
-}
-
-static void draw_help(NexBuffer *b)
-{
-    int s = ui_scale(b) - 1;
-
-    if (s < 2)
-        s = 2;
-
-    if (!app.show_help)
-        return;
-
-    text(b, "X OK  O VOLTAR  START OPCOES  SELECT AJUDA",
-         b->width / 12, b->height * 9 / 10, s, MUTED);
-}
-
-/* =====================================================
-   SPLASH
-   ===================================================== */
-
-static void draw_splash(NexBuffer *b, int progress)
-{
-    int w = b->width;
-    int h = b->height;
-    int size = h/8;
-    int scale = w/150;
-    int barw = w/3;
-    int barh = h/70;
-
-    if (scale < 5) scale = 5;
-    if (scale > 12) scale = 12;
-    if (barh < 5) barh = 5;
-
-    background(b);
-
-    logo(b, w/2-size/2, h/5, size);
-
-    centered(b, "NEXPLAY", w/2,
-             h/2, scale, WHITE);
-
-    centered(b, VERSION, w/2,
-             h/2 + scale*9, 4, CYAN);
-
-    centered(b, "PREPARANDO INTERFACE",
-             w/2, h*2/3, 3, MUTED);
-
-    rect(b, w/3, h*3/4, barw, barh, LINE);
-    rect(b, w/3, h*3/4,
-         barw*progress/100, barh, CYAN);
-
-    border(b, w/3, h*3/4,
-           barw, barh, 2, BLUE);
-}
-
-/* =====================================================
-   HOME
-   ===================================================== */
-
-static const char *games[] = {
-    "XBOX CLOUD",
-    "GEFORCE NOW",
-    "BIBLIOTECA",
-    "COLECOES"
+static const u32 bars[8] = {
+	GR33N_RGB(255,255,255),
+	GR33N_RGB(255,255,  0),
+	GR33N_RGB(  0,255,255),
+	GR33N_RGB(  0,255,  0),
+	GR33N_RGB(255,  0,255),
+	GR33N_RGB(255,  0,  0),
+	GR33N_RGB(  0,  0,255),
+	GR33N_RGB( 16, 16, 16)
 };
 
-static const char *media[] = {
-    "YOUTUBE",
-    "BIBLIOTECA",
-    "COLECOES",
-    "AJUSTES"
-};
-
-static void draw_home(NexBuffer *b)
+static void draw_pattern(gr33nSurface *s, u32 tick)
 {
-    int w = b->width;
-    int h = b->height;
-    int margin = w/14;
-    int gap = w/45;
-    int cardw = (w - 2*margin - 3*gap)/4;
-    int cardh = h*3/10;
-    int cy = h*46/100;
-    int ty = h*36/100;
-    int s = ui_scale(b);
-    int tab_w = 6 * 4 * s;
-    int i;
-    const char **items;
+	u32 stride = s->pitch / 4;
+	u32 bars_h = (s->height * 2) / 3;
+	u32 x, y;
 
-    background(b);
-    header(b, "SEU HUB DE JOGOS");
+	for (x = 0; x < s->width; x++)
+		rowbuf[x] = bars[(x * 8) / s->width];
+	for (y = 0; y < bars_h; y++)
+		copyBytes(s->pixels + y * stride, rowbuf, s->pitch);
 
-    /* Abas */
-    text(b, "JOGOS", margin, ty, s,
-         app.tab == 0 ? WHITE : MUTED);
-    text(b, "MIDIA", margin + w/8, ty, s,
-         app.tab == 1 ? WHITE : MUTED);
+	for (x = 0; x < s->width; x++) {
+		u32 v = ((x + tick * 2) * 256 / s->width) & 0xff;
+		rowbuf[x] = GR33N_RGB(v, v >> 1, 255 - v);
+	}
+	for (y = bars_h; y < s->height; y++)
+		copyBytes(s->pixels + y * stride, rowbuf, s->pitch);
 
-    rect(b, margin + (app.tab == 0 ? 0 : w/8),
-         ty + 5*s + 6, tab_w,
-         app.focus_tabs ? 5 : 3, CYAN);
-
-    items = app.tab == 0 ? games : media;
-
-    for (i = 0; i < HOME_ITEMS; ++i) {
-        int x = margin + i*(cardw+gap);
-
-        card(b, x, cy, cardw, cardh,
-             items[i],
-             (!app.focus_tabs && i == app.selected),
-             i % 3);
-    }
-
-    text(b, app.profile == 0 ? "PERFIL: PRINCIPAL"
-                             : "PERFIL: CONVIDADO",
-         margin, h*80/100, 3, CYAN);
-
-    draw_help(b);
+	gfxFillRect(s, (int)((tick * 8) % s->width), 0, 6, (int)s->height,
+	            GR33N_RGB(255,255,255));
+	gfxRect(s, 0, 0, (int)s->width, (int)s->height, 3, GR33N_RGB(0,255,64));
 }
 
-/* =====================================================
-   TELAS INTERNAS
-   ===================================================== */
+/* --------------------------------------------------------------------- */
+/* LOOP_TEST: el frame que llega del PC                                  */
+/* --------------------------------------------------------------------- */
 
-static void draw_list(
-    NexBuffer *b,
-    const char *title,
-    const char *const *labels,
-    int count,
-    const char *note)
+/* Escalado por vecino mas cercano de la rejilla a la superficie. Solo se
+ * recalcula la fila cuando cambia la fila origen: 14 calculos de fila y
+ * 720 memcpy, en vez de 921.600 lookups. */
+static void draw_frame(gr33nSurface *s, const linkFrame *f)
 {
-    int w = b->width;
-    int h = b->height;
-    int margin = w/12;
-    int ih = h/12;
-    int gap = h/60;
-    int y0 = h*38/100;
-    int s = ui_scale(b);
-    int i;
+	u32 stride = s->pitch / 4;
+	u32 last_src = 0xffffffffu;
+	u32 x, y;
 
-    background(b);
-    header(b, title);
+	for (y = 0; y < s->height; y++) {
+		u32 sy = (y * f->rows) / s->height;
 
-    for (i = 0; i < count; ++i) {
-        row_item(b, margin, y0 + i*(ih+gap),
-                 w - 2*margin, ih,
-                 labels[i], i == app.selected, s);
-    }
+		if (sy != last_src) {
+			const u8 *src = f->rgb + (sy * f->cols) * 3;
+			for (x = 0; x < s->width; x++) {
+				const u8 *p = src + ((x * f->cols) / s->width) * 3;
+				rowbuf[x] = GR33N_RGB(p[0], p[1], p[2]);
+			}
+			last_src = sy;
+		}
 
-    text(b, note, margin, h*82/100, s, CYAN);
+		copyBytes(s->pixels + y * stride, rowbuf, s->pitch);
+	}
 
-    draw_help(b);
+	gfxRect(s, 0, 0, (int)s->width, (int)s->height, 3, GR33N_RGB(0,255,64));
 }
 
-static int item_count(void)
+static void draw_marker(gr33nSurface *s, int mx, int my, const gr33nPad *pad)
 {
-    switch (app.page) {
-        case PAGE_SETTINGS: return 4;
-        case PAGE_CONTROL:  return 3;
-        case PAGE_HOME:     return HOME_ITEMS;
-        default:            return 2;
-    }
+	u32 col = (pad->held & GR33N_BTN_CROSS) ? GR33N_RGB(0,255,64)
+	                                        : GR33N_RGB(255,255,255);
+	gfxFillRect(s, mx - 24, my - 2, 48, 4, col);
+	gfxFillRect(s, mx - 2, my - 24, 4, 48, col);
+	gfxRect(s, mx - 32, my - 32, 64, 64, 2, col);
 }
 
-static void render_page(NexBuffer *b, int progress)
+/* --------------------------------------------------------------------- */
+/* H264_DEBUG: estados sin imagen                                        */
+/* --------------------------------------------------------------------- */
+
+static void draw_dec_message(gr33nSurface *s, u32 color,
+                             const char *title, const char *detail)
 {
-    static const char *const profile_items[] = {
-        "PERFIL PRINCIPAL", "CONVIDADO"
-    };
-    static const char *const welcome_items[] = {
-        "COMECAR", "VOLTAR"
-    };
-    static const char *const library_items[] = {
-        "MEUS JOGOS", "VOLTAR PARA HOME"
-    };
-    static const char *const collection_items[] = {
-        "FAVORITOS", "VOLTAR PARA HOME"
-    };
-    static const char *const xbox_items[] = {
-        "XBOX CLOUD GAMING - EM BREVE", "VOLTAR PARA HOME"
-    };
-    static const char *const geforce_items[] = {
-        "GEFORCE NOW - EM BREVE", "VOLTAR PARA HOME"
-    };
-    static const char *const youtube_items[] = {
-        "YOUTUBE - EM BREVE", "VOLTAR PARA HOME"
-    };
+	int w = (int)s->width, h = (int)s->height;
 
-    const char *labels[4];
+	gfxFillRect(s, 0, 0, w, h, GR33N_RGB(8, 10, 9));
+	gfxRect(s, 0, 0, w, h, 3, color);
 
-    switch (app.page) {
-        case PAGE_SPLASH:
-            draw_splash(b, progress);
-            break;
+	textDraw(s, (w - textWidth(4, title)) / 2, h / 2 - 60, 4, color, title);
 
-        case PAGE_PROFILE:
-            draw_list(b, "ESCOLHA SEU PERFIL",
-                      profile_items, 2,
-                      "X SELECIONAR PERFIL");
-            break;
-
-        case PAGE_WELCOME:
-            draw_list(b, "BEM VINDO AO NEXPLAY",
-                      welcome_items, 2,
-                      "SEU HUB DE ENTRETENIMENTO");
-            break;
-
-        case PAGE_HOME:
-            draw_home(b);
-            break;
-
-        case PAGE_LIBRARY:
-            draw_list(b, "BIBLIOTECA",
-                      library_items, 2,
-                      "AINDA SEM JOGOS NESTA VERSAO");
-            break;
-
-        case PAGE_COLLECTIONS:
-            draw_list(b, "COLECOES",
-                      collection_items, 2,
-                      "AINDA SEM COLECOES NESTA VERSAO");
-            break;
-
-        case PAGE_XBOX:
-            draw_list(b, "XBOX CLOUD GAMING",
-                      xbox_items, 2,
-                      "SERVICO AINDA NAO DISPONIVEL");
-            break;
-
-        case PAGE_GEFORCE:
-            draw_list(b, "GEFORCE NOW",
-                      geforce_items, 2,
-                      "SERVICO AINDA NAO DISPONIVEL");
-            break;
-
-        case PAGE_YOUTUBE:
-            draw_list(b, "YOUTUBE",
-                      youtube_items, 2,
-                      "SERVICO AINDA NAO DISPONIVEL");
-            break;
-
-        case PAGE_SETTINGS:
-            labels[0] = app.sound ? "SOM: LIGADO"
-                                  : "SOM: DESLIGADO";
-            labels[1] = app.animations ? "ANIMACOES: LIGADAS"
-                                       : "ANIMACOES: DESLIGADAS";
-            labels[2] = app.fps_priority ?
-                        "PRIORIDADE DE DESEMPENHO: ATIVA" :
-                        "PRIORIDADE DE DESEMPENHO: DESATIVADA";
-            labels[3] = "VOLTAR PARA HOME";
-            draw_list(b, "CONFIGURACOES", labels, 4,
-                      "SOM E ANIMACOES AINDA NAO IMPLEMENTADOS");
-            break;
-
-        case PAGE_CONTROL:
-            labels[0] = app.sound ? "SOM: LIGADO"
-                                  : "SOM: DESLIGADO";
-            labels[1] = "CONFIGURACOES";
-            labels[2] = "SAIR DO NEXPLAY";
-            draw_list(b, "CENTRO DE CONTROLE", labels, 3,
-                      "START OU O PARA FECHAR");
-            break;
-
-        default:
-            draw_home(b);
-            break;
-    }
+	if (detail && detail[0])
+		textWrap(s, w / 2 - 380, h / 2, 2, GR33N_RGB(200, 210, 205),
+		         760, 28, 4, detail);
 }
 
-/* =====================================================
-   DOUBLE BUFFER
-   ===================================================== */
+/* --------------------------------------------------------------------- */
+/* TLS_DEBUG: la pantalla de la peticion                                 */
+/* --------------------------------------------------------------------- */
 
-static void render_frame(
-    gcmContextData *context,
-    NexBuffer buffers[FRAMEBUFFER_COUNT],
-    int *front,
-    int progress)
+/* Estos siete son de los que salen EN MITAD DEL LOGIN, y estaban sin
+ * traducir: quien ponia GR33N en ingles veia "Negociando TLS" justo en la
+ * pantalla donde mas te importa entender que esta pasando. */
+static const char *tls_state_name(tlsState st)
 {
-    int back = 1 - *front;
-
-    wait_flip_complete();
-
-    render_page(&buffers[back], progress);
-
-    if (flip_to(context, (u32)back))
-        *front = back;
+	switch (st) {
+	case TLS_RESOLVING:
+		return TR("Resolviendo el nombre", "Resolving the name",
+		          "Résolution du nom", "Risoluzione del nome",
+		          "Resolvendo o nome");
+	case TLS_CONNECTING:
+		return TR("Abriendo el socket", "Opening the socket",
+		          "Ouverture du socket", "Apertura del socket",
+		          "Abrindo o socket");
+	case TLS_HANDSHAKE:
+		return TR("Negociando TLS", "Negotiating TLS",
+		          "Négociation TLS", "Negoziazione TLS",
+		          "Negociando TLS");
+	case TLS_REQUEST:
+		return TR("Pidiendo el documento", "Requesting the document",
+		          "Demande du document", "Richiesta del documento",
+		          "Pedindo o documento");
+	case TLS_DONE:
+		return TR("Listo", "Done", "Terminé", "Fatto", "Pronto");
+	case TLS_FAILED:
+		return TR("Fallo", "Failed", "Échec", "Errore", "Falhou");
+	default:
+		return TR("En espera", "Waiting", "En attente", "In attesa",
+		          "Aguardando");
+	}
 }
 
-/* =====================================================
-   NAVEGACAO
-   ===================================================== */
-
-static void home(void)
+/* Pie de la pantalla de cuenta. Aqui SIEMPRE se puede volver con Atras,
+ * asi que se dice. Una pantalla de la que no sabes salir es una trampa. */
+static void draw_auth_hints(gr33nSurface *s, const authInfo *a)
 {
-    app.page = PAGE_HOME;
-    app.selected = 0;
-    app.focus_tabs = 0;
+	int w = (int)s->width, h = (int)s->height;
+	char hints[96];
+	int tw;
+
+	if (a->state == AUTH_WAITING)
+		snprintf(hints, sizeof(hints), "%s  Cancelar y volver",
+		         (uiBtnBack() == GR33N_BTN_CROSS) ? "X" : "O");
+	else if (a->state == AUTH_IDLE || a->state == AUTH_FAILED)
+		snprintf(hints, sizeof(hints), "%s  Empezar        %s  Volver",
+		         (uiBtnOk()   == GR33N_BTN_CROSS) ? "X" : "O",
+		         (uiBtnBack() == GR33N_BTN_CROSS) ? "X" : "O");
+	else
+		snprintf(hints, sizeof(hints), "%s  Volver",
+		         (uiBtnBack() == GR33N_BTN_CROSS) ? "X" : "O");
+
+	tw = textWidth(2, hints);
+
+	gfxFillRect(s, 0, h - 56, w, 56, GR33N_RGB(6, 12, 10));
+	gfxFillRect(s, 0, h - 56, w, 2, GR33N_RGB(40, 50, 45));
+	textDraw(s, (w - tw) / 2, h - 56 + 18, 2, GR33N_RGB(150, 170, 165), hints);
 }
 
-static void open_selected(void)
+static void draw_tls_screen(gr33nSurface *s)
 {
-    if (app.page == PAGE_PROFILE) {
-        app.profile = app.selected;
-        app.page = PAGE_WELCOME;
-        app.selected = 0;
-        return;
-    }
+	const tlsInfo *t = tlsStatus();
+	int w = (int)s->width, h = (int)s->height;
+	int x = 120, y = 120;
+	u32 accent = (t->state == TLS_FAILED) ? GR33N_RGB(255, 80, 80)
+	           : (t->state == TLS_DONE)   ? GR33N_RGB(0, 255, 64)
+	                                      : GR33N_RGB(120, 160, 255);
+	char line[160];
 
-    if (app.page == PAGE_WELCOME) {
-        if (app.selected == 0)
-            home();
-        else {
-            app.page = PAGE_PROFILE;
-            app.selected = 0;
-        }
-        return;
-    }
+	gfxFillRect(s, 0, 0, w, h, GR33N_RGB(8, 10, 14));
+	gfxRect(s, 0, 0, w, h, 3, accent);
 
-    if (app.page == PAGE_HOME) {
-        if (app.focus_tabs) {
-            app.focus_tabs = 0;
-            return;
-        }
+	textDraw(s, x, y, 4, accent, tls_state_name(t->state));
+	y += 64;
 
-        if (app.tab == 0) {
-            switch (app.selected) {
-                case 0: app.page = PAGE_XBOX; break;
-                case 1: app.page = PAGE_GEFORCE; break;
-                case 2: app.page = PAGE_LIBRARY; break;
-                case 3: app.page = PAGE_COLLECTIONS; break;
-            }
-        } else {
-            switch (app.selected) {
-                case 0: app.page = PAGE_YOUTUBE; break;
-                case 1: app.page = PAGE_LIBRARY; break;
-                case 2: app.page = PAGE_COLLECTIONS; break;
-                case 3: app.page = PAGE_SETTINGS; break;
-            }
-        }
+	snprintf(line, sizeof(line), "%s", t->host);
+	textDraw(s, x, y, 2, GR33N_RGB(200, 210, 220), line);
+	y += 40;
 
-        app.selected = 0;
-        return;
-    }
+	if (t->state == TLS_FAILED) {
+		textWrap(s, x, y, 2, GR33N_RGB(255, 160, 160), w - x * 2, 28, 4, t->err);
+		return;
+	}
 
-    if (app.page == PAGE_CONTROL) {
-        if (app.selected == 0) {
-            app.sound = !app.sound;
-        } else if (app.selected == 1) {
-            app.page = PAGE_SETTINGS;
-            app.selected = 0;
-        } else {
-            exit_requested = 1;
-        }
-        return;
-    }
+	if (t->ip[0]) {
+		snprintf(line, sizeof(line), "direccion   %s   (%u ms)",
+		         t->ip, (unsigned)t->ms_resolve);
+		textDraw(s, x, y, 2, GR33N_RGB(150, 165, 180), line); y += 30;
+	}
 
-    if (app.page == PAGE_SETTINGS) {
-        if (app.selected == 0)
-            app.sound = !app.sound;
-        else if (app.selected == 1)
-            app.animations = !app.animations;
-        else if (app.selected == 2)
-            app.fps_priority = !app.fps_priority;
-        else
-            home();
-        return;
-    }
+	if (t->ms_connect) {
+		snprintf(line, sizeof(line), "socket      %u ms", (unsigned)t->ms_connect);
+		textDraw(s, x, y, 2, GR33N_RGB(150, 165, 180), line); y += 30;
+	}
 
-    /* Telas de servico/biblioteca/colecoes:
-       item 0 ainda nao faz nada, item 1 volta. */
-    if (app.selected == 1)
-        home();
+	if (t->version[0]) {
+		snprintf(line, sizeof(line), "protocolo   %s   %s",
+		         t->version, t->cipher);
+		textDraw(s, x, y, 2, GR33N_RGB(200, 210, 220), line); y += 30;
+
+		snprintf(line, sizeof(line), "apreton     %u ms",
+		         (unsigned)t->ms_handshake);
+		textDraw(s, x, y, 2, GR33N_RGB(150, 165, 180), line); y += 30;
+	}
+
+	if (t->peer[0]) {
+		y += 10;
+		textWrap(s, x, y, 2, GR33N_RGB(200, 210, 220),
+		         w - x * 2, 28, 2, t->peer);
+		y += 60;
+
+		/* Lo mas importante de toda la pantalla: si la cadena valida o
+		 * no. En verde o en rojo, sin medias tintas. */
+		snprintf(line, sizeof(line), "certificado %s", t->verify_txt);
+		textDraw(s, x, y, 3, t->verify_flags ? GR33N_RGB(255, 80, 80)
+		                                     : GR33N_RGB(0, 255, 64), line);
+		y += 46;
+	}
+
+	if (t->state == TLS_DONE) {
+		snprintf(line, sizeof(line), "HTTP %d   %u bytes   %u ms",
+		         t->http_status, (unsigned)t->body_len,
+		         (unsigned)t->ms_request);
+		textDraw(s, x, y, 3, accent, line);
+		y += 46;
+
+		{
+			u32 n = 0;
+			const char *b = tlsBody(&n);
+			if (b) textWrap(s, x, y, 2, GR33N_RGB(130, 145, 160),
+			                w - x * 2, 26, 6, b);
+		}
+	}
 }
 
-static void go_back(void)
+/* --------------------------------------------------------------------- */
+/* INICIAR_SESION: el codigo, grande                                     */
+/* --------------------------------------------------------------------- */
+
+static void draw_auth_screen(gr33nSurface *s)
 {
-    switch (app.page) {
-        case PAGE_SPLASH:
-            break;
+	const authInfo *a = authStatus();
+	int w = (int)s->width, h = (int)s->height;
+	u32 accent = (a->state == AUTH_FAILED) ? GR33N_RGB(255, 80, 80)
+	           : (a->state == AUTH_OK)     ? GR33N_RGB(0, 255, 64)
+	                                       : GR33N_RGB(0, 220, 160);
+	char line[160];
+	int y = 90;
 
-        case PAGE_CONTROL:
-            app.page = app.previous_page;
-            app.selected = app.previous_selected;
-            break;
+	gfxFillRect(s, 0, 0, w, h, GR33N_RGB(8, 14, 12));
+	gfxRect(s, 0, 0, w, h, 3, accent);
 
-        case PAGE_HOME:
-            app.tab = 0;
-            app.selected = 0;
-            app.focus_tabs = 0;
-            break;
+	switch (a->state) {
+	case AUTH_IDLE: {
+		/* SIN TILDES, Y NO ES DESCUIDO AL REVES.
+		 *
+		 * Aqui ponia "Iniciar sesion" CON tilde, y en la consola salia
+		 * un hueco donde va la o: la fuente empotrada es ASCII 32..122 y
+		 * no tiene ni una vocal acentuada. Llevaba asi desde que se
+		 * escribio la pantalla; se ve al traducir porque hay que pasar
+		 * por cada cadena una por una.
+		 *
+		 * En el resto del proyecto el castellano va sin tildes por esto
+		 * mismo. Estas cuatro se habian colado. */
+		const char *tit = TR("Iniciar sesion", "Sign in",
+		"Se connecter",
+		"Accedi",
+		"Entrar");
 
-        default:
-            home();
-            break;
-    }
+		textDraw(s, (w - textWidth(4, tit)) / 2, h / 2 - 90, 4, accent, tit);
+		textWrap(s, w / 2 - 400, h / 2 - 20, 2, GR33N_RGB(190, 205, 200),
+		         800, 30, 4,
+		         authHaveToken()
+		             ? TR("Ya hay una sesion guardada en esta consola. "
+		                  "Pulsa X para volver a entrar con otra cuenta.",
+		                  "There is already a session saved on this "
+		                  "console. Press X to sign in with a different "
+		                  "account.",
+		"Une session est déjà enregistrée sur cette console. Appuie sur X pour te connecter avec un autre compte.",
+		"C'è già una sessione salvata su questa console. Premi X per accedere con un altro account.",
+		"Já existe uma sessão salva neste console. Aperte X para entrar com outra conta.")
+		             : TR("Pulsa X y la consola te dara un codigo corto "
+		                  "para escribir en el movil o en el PC.",
+		                  "Press X and the console will give you a short "
+		                  "code to type on your phone or PC.",
+		"Appuie sur X et la console te donnera un code court à saisir sur ton téléphone ou ton PC.",
+		"Premi X e la console ti darà un codice breve da digitare sul telefono o sul PC.",
+		"Aperte X e o console vai te dar um código curto para digitar no celular ou no PC."));
+		{
+			const char *b = TR("X  Empezar", "X  Start",
+		"X  Commencer",
+		"X  Inizia",
+		"X  Começar");
+			textDraw(s, (w - textWidth(3, b)) / 2, h / 2 + 130, 3, accent, b);
+		}
+		break;
+	}
+
+	case AUTH_REQUESTING: {
+		const char *t = TR("Pidiendo codigo...", "Requesting code...",
+		"Demande du code...",
+		"Richiesta del codice...",
+		"Pedindo o código...");
+		textDraw(s, (w - textWidth(4, t)) / 2, h / 2 - 20, 4, accent, t);
+		break;
+	}
+
+	case AUTH_WAITING: {
+		int cw;
+
+		textDraw(s, 100, y, 3, GR33N_RGB(190, 205, 200),
+		         TR("1.  Entra en esta direccion:",
+		            "1.  Go to this address:",
+		"1.  Va à cette adresse :",
+		"1.  Vai a questo indirizzo:",
+		"1.  Acesse este endereço:"));
+		y += 54;
+		textDraw(s, 140, y, 4, GR33N_RGB(255, 255, 255), a->verify_uri);
+		y += 80;
+
+		textDraw(s, 100, y, 3, GR33N_RGB(190, 205, 200),
+		         TR("2.  Escribe este codigo:",
+		            "2.  Type this code:",
+		"2.  Saisis ce code :",
+		"2.  Digita questo codice:",
+		"2.  Digite este código:"));
+		y += 60;
+
+		/* El codigo, lo mas grande que quepa. Es lo unico que el usuario
+		 * tiene que copiar a mano, posiblemente desde el sofa y a tres
+		 * metros de la tele. */
+		cw = textWidth(9, a->user_code);
+		gfxFillRect(s, (w - cw) / 2 - 40, y - 20, cw + 80, 110,
+		            GR33N_RGB(14, 24, 20));
+		gfxRect(s, (w - cw) / 2 - 40, y - 20, cw + 80, 110, 3, accent);
+		textDraw(s, (w - cw) / 2, y + 6, 9, accent, a->user_code);
+		y += 140;
+
+		snprintf(line, sizeof(line),
+		         TR("Esperando...   %u s de %u   %u consultas",
+		            "Waiting...   %u s of %u   %u polls",
+		"Attente...   %u s sur %u   %u requêtes",
+		"In attesa...   %u s di %u   %u richieste",
+		"Aguardando...   %u s de %u   %u consultas"),
+		         (unsigned)a->elapsed_s, (unsigned)a->expires_s,
+		         (unsigned)a->polls);
+		textDraw(s, 100, y, 2, GR33N_RGB(140, 160, 155), line);
+		y += 36;
+
+		break;
+	}
+
+	case AUTH_OK: {
+		const char *t = TR("Sesion iniciada", "Signed in",
+		"Connecté",
+		"Accesso eseguito",
+		"Conectado");
+
+		textDraw(s, (w - textWidth(5, t)) / 2, h / 2 - 60, 5, accent, t);
+		textWrap(s, w / 2 - 400, h / 2 + 30, 2, GR33N_RGB(190, 205, 200),
+		         800, 30, 3,
+		         TR("El token queda guardado en la consola. En el proximo "
+		            "arranque no hara falta repetir esto.",
+		            "The token is saved on the console. Next time you "
+		            "start up you will not have to do this again.",
+		"Le jeton reste enregistré sur la console. Au prochain démarrage, tu n'auras pas à recommencer.",
+		"Il token resta salvato sulla console. Al prossimo avvio non dovrai rifarlo.",
+		"O token fica salvo no console. Na próxima inicialização não será preciso repetir isto."));
+		break;
+	}
+
+	case AUTH_FAILED: {
+		const char *t = TR("No se pudo entrar", "Sign-in failed",
+		"Échec de la connexion",
+		"Accesso non riuscito",
+		"Não foi possível entrar");
+		const char *b = TR("X  Reintentar", "X  Try again",
+		"X  Réessayer",
+		"X  Riprova",
+		"X  Tentar de novo");
+
+		textDraw(s, (w - textWidth(4, t)) / 2, h / 2 - 80, 4, accent, t);
+		textWrap(s, w / 2 - 420, h / 2 - 10, 2, GR33N_RGB(255, 170, 170),
+		         840, 30, 4, a->err);
+		textDraw(s, (w - textWidth(3, b)) / 2, h / 2 + 150, 3, accent, b);
+		break;
+	}
+	}
+
+	draw_auth_hints(s, a);
 }
 
-static void toggle_options(void)
+/* --------------------------------------------------------------------- */
+/* Panel de estadisticas (ajuste Debug)                                  */
+/* --------------------------------------------------------------------- */
+
+#define HUD_LINES  18
+#define HUD_COLS   96
+
+static const char *link_state_name(linkState st)
 {
-    if (app.page == PAGE_SPLASH)
-        return;
-
-    if (app.page == PAGE_CONTROL) {
-        go_back();
-        return;
-    }
-
-    app.previous_page = app.page;
-    app.previous_selected = app.selected;
-    app.page = PAGE_CONTROL;
-    app.selected = 0;
+	switch (st) {
+	case LINK_UP:        return "UP";
+	case LINK_SEARCHING: return "buscando";
+	default:             return "DOWN";
+	}
 }
 
-static void move_selection(u32 pressed)
+static const char *dec_state_name(decState st)
 {
-    int count = item_count();
-
-    if (app.page == PAGE_HOME) {
-        if (app.focus_tabs) {
-            if (pressed & K_LEFT)
-                app.tab = 0;
-            if (pressed & K_RIGHT)
-                app.tab = 1;
-            if (pressed & K_DOWN)
-                app.focus_tabs = 0;
-        } else {
-            if ((pressed & K_LEFT) && app.selected > 0)
-                app.selected--;
-            if ((pressed & K_RIGHT) && app.selected < count - 1)
-                app.selected++;
-            if (pressed & K_UP)
-                app.focus_tabs = 1;
-        }
-        return;
-    }
-
-    if ((pressed & K_UP) && app.selected > 0)
-        app.selected--;
-
-    if ((pressed & K_DOWN) && app.selected < count - 1)
-        app.selected++;
+	switch (st) {
+	case DEC_OPENING: return "abriendo";
+	case DEC_PLAYING: return "ok";
+	case DEC_FAILED:  return "ERROR";
+	default:          return "-";
+	}
 }
 
-/* Retorna 1 se algo mudou e precisa redesenhar. */
-static int handle_input(u32 pressed)
+/* Microsegundos a "M.CC" milisegundos. En LAN el RTT vive en cientos de
+ * microsegundos, asi que redondear a milisegundos enteros no sirve. */
+static void fmt_ms(char *buf, size_t n, u32 us)
 {
-    NexState before = app;
-
-    if (pressed & K_DPAD)
-        move_selection(pressed);
-
-    if (app.page == PAGE_HOME) {
-        if (pressed & K_L1)
-            app.tab = 0;
-        if (pressed & K_R1)
-            app.tab = 1;
-    }
-
-    if (pressed & K_CROSS)
-        open_selected();
-
-    if (pressed & K_CIRCLE)
-        go_back();
-
-    if (pressed & (K_START | K_TRIANGLE))
-        toggle_options();
-
-    if (pressed & K_SELECT)
-        app.show_help = !app.show_help;
-
-    return memcmp(&before, &app, sizeof(app)) != 0;
+	snprintf(buf, n, "%u.%02u", (unsigned)(us / 1000u),
+	         (unsigned)((us % 1000u) / 10u));
 }
 
-/* =====================================================
-   CONTROLE
-   ===================================================== */
+typedef struct {
+	char line[HUD_LINES][HUD_COLS];
+	u32  col[HUD_LINES];
+	u32  n;   /* sin signo a proposito: la macro HUD_ADD propaga los
+	           * incrementos y genera comparaciones "n + k < 18", el
+	           * patron que dispara -Wstrict-overflow en ppu-gcc */
+} hudLines;
 
-static u32 read_buttons(void)
+/* El HUD se construye una vez por frame y sirve para dos cosas: pintarlo
+ * en la tele y mandarlo al log del PC. De ahi que este separado del
+ * dibujo: asi lo que ves en pantalla y lo que leo yo en el log no se
+ * pueden separar nunca, por definicion. */
+static void hud_build(hudLines *H, gr33nSurface *s, const gr33nPad *pad,
+                      f32 fps, f32 ms, const e2eStats *e2e, int live,
+                      const phaseStats *ph)
 {
-    padInfo info;
-    padData data;
-    u32 now = 0;
+	const u32 fg   = GR33N_RGB(0, 255, 64);
+	const u32 fg2  = GR33N_RGB(220, 220, 220);
+	const u32 hot  = GR33N_RGB(0, 220, 255);
+	const u32 warn = GR33N_RGB(255, 180, 0);
 
-    memset(&info, 0, sizeof(info));
-    memset(&data, 0, sizeof(data));
+	const linkInfo *lk = linkStatus();
 
-    if (ioPadGetInfo(&info) != 0 || !info.status[0])
-        return 0;
+	char a[16], b[16], c[16];
+	char btns[96];
+	int i;
+	size_t bn = 0;   /* indice sin signo: en aritmetica sin signo el
+	                  * desbordamiento esta definido, asi que este
+	                  * chequeo de limites no puede disparar
+	                  * -Wstrict-overflow como el de ui.c */
 
-    if (ioPadGetData(0, &data) != 0 || data.len == 0)
-        return 0;
+	H->n = 0;
 
-    if (data.BTN_UP)       now |= K_UP;
-    if (data.BTN_DOWN)     now |= K_DOWN;
-    if (data.BTN_LEFT)     now |= K_LEFT;
-    if (data.BTN_RIGHT)    now |= K_RIGHT;
-    if (data.BTN_CROSS)    now |= K_CROSS;
-    if (data.BTN_CIRCLE)   now |= K_CIRCLE;
-    if (data.BTN_TRIANGLE) now |= K_TRIANGLE;
-    if (data.BTN_START)    now |= K_START;
-    if (data.BTN_SELECT)   now |= K_SELECT;
-    if (data.BTN_L1)       now |= K_L1;
-    if (data.BTN_R1)       now |= K_R1;
+	#define HUD_ADD(colour, ...) do { \
+		if (H->n < HUD_LINES) { \
+			snprintf(H->line[H->n], HUD_COLS, __VA_ARGS__); \
+			H->col[H->n] = (colour); \
+			H->n++; \
+		} \
+	} while (0)
 
-    return now;
+	HUD_ADD(fg, "%s %s", GR33N_NAME, GR33N_VERSION);
+
+	HUD_ADD(fg2, "fps %d.%d  frame %d.%d ms",
+	        (int)fps, ((int)(fps * 10)) % 10,
+	        (int)ms, ((int)(ms * 10)) % 10);
+
+	HUD_ADD(fg2, "display %dx%d  surface %dx%d %s",
+	        (int)videoDisplayWidth(), (int)videoDisplayHeight(),
+	        (int)s->width, (int)s->height,
+	        videoSurfaceInMain() ? "[main]" : "[vram]");
+
+	{
+		char d[4][16];
+		fmt_ms(d[0], sizeof(d[0]), ph->ms_surf);
+		fmt_ms(d[1], sizeof(d[1]), ph->ms_cont);
+		fmt_ms(d[2], sizeof(d[2]), ph->ms_hud);
+		fmt_ms(d[3], sizeof(d[3]), ph->ms_flip);
+		HUD_ADD(hot, "fase surf %s cont %s hud %s flip %s ms",
+		        d[0], d[1], d[2], d[3]);
+	}
+
+	HUD_ADD(lk->state == LINK_UP ? fg2 : warn,
+	        "net %s  ip %s", link_state_name(lk->state), lk->local_ip);
+
+	if (lk->state == LINK_UP) {
+		HUD_ADD(fg2, "srv %s %s",
+		        lk->server_name[0] ? lk->server_name : "-", lk->server_ip);
+
+		fmt_ms(a, sizeof(a), lk->rtt_last);
+		fmt_ms(b, sizeof(b), lk->rtt_avg);
+		fmt_ms(c, sizeof(c), lk->jitter);
+		HUD_ADD(fg2, "rtt %s avg %s jit %s ms", a, b, c);
+
+		fmt_ms(a, sizeof(a), lk->rtt_min);
+		fmt_ms(b, sizeof(b), lk->rtt_max);
+		HUD_ADD(fg2, "min %s max %s  loss %u%%  %u pps",
+		        a, b, (unsigned)lk->loss_pct, (unsigned)lk->pps);
+
+		HUD_ADD(live ? hot : fg2,
+		        "video %s  %u fps  huecos %u",
+		        live ? "live" : "-",
+		        (unsigned)lk->fps_rx, (unsigned)lk->frame_gaps);
+
+		if (live) {
+			fmt_ms(a, sizeof(a), lk->wait_us);
+			HUD_ADD(hot, "lag %u inputs  espera %s ms",
+			        (unsigned)lk->frame_lag, a);
+		}
+
+		if (e2e->valid) {
+			fmt_ms(a, sizeof(a), e2e->last);
+			fmt_ms(b, sizeof(b), e2e->avg);
+			HUD_ADD(hot, "e2e %s avg %s ms", a, b);
+
+			fmt_ms(a, sizeof(a), e2e->min);
+			fmt_ms(b, sizeof(b), e2e->max);
+			HUD_ADD(hot, "e2e min %s max %s ms", a, b);
+		}
+	}
+
+	{
+		const decInfo *d = decStatus();
+
+		if (d->state == DEC_FAILED) {
+			HUD_ADD(warn, "vdec ERROR %.76s", d->err);
+		} else if (d->state != DEC_IDLE) {
+			HUD_ADD(hot, "vdec %s %ux%u  %u SPU  au %u/%u  dec %u  err %u",
+			        dec_state_name(d->state),
+			        (unsigned)d->width, (unsigned)d->height,
+			        (unsigned)d->spus,
+			        (unsigned)d->au_index, (unsigned)d->au_count,
+			        (unsigned)d->frames_decoded, (unsigned)d->errors);
+
+			if (d->state == DEC_PLAYING) {
+				u32 pace = d->pace_us_avg ? d->pace_us_avg : d->pace_us_last;
+
+				fmt_ms(a, sizeof(a), d->decode_us_last);
+				fmt_ms(b, sizeof(b), d->decode_us_avg);
+				HUD_ADD(hot, "latencia %s avg %s ms  (min %u max %u ms)",
+				        a, b,
+				        (unsigned)(d->decode_us_min / 1000),
+				        (unsigned)(d->decode_us_max / 1000));
+
+				/* EL NUMERO QUE DECIDE 720p60. La latencia dice cuanto
+				 * tarda en aparecer el primer frame; el ritmo dice cuantos
+				 * caben por segundo. Con la tuberia llena, el primero sube
+				 * y el segundo baja. */
+				fmt_ms(a, sizeof(a), pace);
+				fmt_ms(b, sizeof(b), d->pace_us_min);
+				HUD_ADD(hot, "ritmo %s ms = %u fps  (mejor %s ms)",
+				        a, (unsigned)(pace ? 1000000u / pace : 0), b);
+
+				HUD_ADD(fg2, "tuberia %u/%u en vuelo  descartes %u",
+				        (unsigned)d->inflight, (unsigned)d->inflight_max,
+				        (unsigned)d->drops);
+			}
+		}
+	}
+
+	{
+		const xblProfile *pr = authProfile();
+
+		if (pr->state == PROF_OK)
+			HUD_ADD(fg2, "perfil %s  %u G  cadena %u ms",
+			        pr->gamertag, (unsigned)pr->gamerscore,
+			        (unsigned)pr->ms_total);
+		else if (pr->state == PROF_FAILED)
+			HUD_ADD(warn, "perfil ERROR %.70s", pr->err);
+		else if (pr->state == PROF_WORKING)
+			HUD_ADD(hot, "perfil cargando...");
+	}
+
+	{
+		const authInfo *a = authStatus();
+
+		if (a->state == AUTH_FAILED)
+			HUD_ADD(warn, "auth ERROR %.76s", a->err);
+		else if (a->state == AUTH_WAITING)
+			HUD_ADD(hot, "auth codigo %s  %u/%u s  %u consultas",
+			        a->user_code, (unsigned)a->elapsed_s,
+			        (unsigned)a->expires_s, (unsigned)a->polls);
+		else if (a->state == AUTH_OK)
+			HUD_ADD(hot, "auth sesion iniciada");
+	}
+
+	{
+		const tlsInfo *t = tlsStatus();
+
+		if (t->state == TLS_FAILED) {
+			HUD_ADD(warn, "tls ERROR %.78s", t->err);
+		} else if (t->state != TLS_IDLE) {
+			HUD_ADD(hot, "tls %s %s  %s",
+			        t->version[0] ? t->version : "-",
+			        t->cipher[0] ? t->cipher : "-",
+			        t->verify_flags ? "CERT INVALIDO" : "cert ok");
+			HUD_ADD(fg2, "tls dns %u  con %u  tls %u  http %u ms  -> %d",
+			        (unsigned)t->ms_resolve, (unsigned)t->ms_connect,
+			        (unsigned)t->ms_handshake, (unsigned)t->ms_request,
+			        t->http_status);
+		}
+	}
+
+	/* WebRTC. Va en el HUD y no en una pantalla propia por lo mismo que
+	 * TLS: es una prueba de diagnostico, no una funcion del programa.
+	 *
+	 * Lo que se ensena mientras corre es EN QUE PASO VA, porque uno de
+	 * ellos -la clave RSA- puede tardar varios segundos y sin esto la
+	 * consola pareceria colgada. Ya nos paso con videoInit. */
+	{
+		const wrtcInfo *w = wrtcStatus();
+
+		switch (w->state) {
+		case WRTC_IDLE:
+			break;
+		case WRTC_MIDIENDO:
+			HUD_ADD(hot, "webrtc midiendo esperas...");
+			break;
+		case WRTC_INIT:
+			HUD_ADD(hot, "webrtc arrancando libpeer...");
+			break;
+		case WRTC_CREANDO:
+			HUD_ADD(hot, "webrtc generando la clave RSA... (puede tardar)");
+			break;
+		case WRTC_OFERTA:
+			HUD_ADD(hot, "webrtc armando la oferta SDP...");
+			break;
+		case WRTC_CERRANDO:
+			HUD_ADD(hot, "webrtc cerrando...");
+			break;
+		case WRTC_FALLO:
+			HUD_ADD(warn, "webrtc ERROR %.72s", w->err);
+			break;
+		case WRTC_LISTO:
+			HUD_ADD(hot, "webrtc init %u  clave %u  oferta %u  cierre %u ms",
+			        (unsigned)w->ms_init, (unsigned)w->ms_create,
+			        (unsigned)w->ms_offer, (unsigned)w->ms_close);
+			HUD_ADD(fg2, "webrtc usleep 1ms->%u us  netPoll 1ms->%u us",
+			        (unsigned)w->us_usleep_1000,
+			        (unsigned)w->us_poll_1000);
+			HUD_ADD(fg2, "webrtc sdp %u B  102:%d fmtp:%d setup:%d fp:%d remb:%d",
+			        (unsigned)w->sdp_len, w->sdp_pt102, w->sdp_fmtp,
+			        w->sdp_setup_active, w->sdp_fingerprint, w->sdp_remb);
+			HUD_ADD(fg2, "webrtc candidatos  host:%d  srflx:%d",
+			        w->sdp_host, w->sdp_srflx);
+			break;
+		}
+	}
+
+	/* El servidor de depuracion vive aqui ahora, no en la barra
+	 * superior: es informacion nuestra, no del usuario. */
+	{
+		const linkInfo *lk = linkStatus();
+
+		if (lk->state == LINK_UP)
+			HUD_ADD(fg2, "debug %s %s",
+			        lk->server_name[0] ? lk->server_name : "servidor",
+			        lk->server_ip);
+	}
+
+	HUD_ADD(fg2, "pad %s  port %d", pad->connected ? "ok" : "no", pad->port);
+
+	HUD_ADD(fg2, "lx %d ly %d  rx %d ry %d",
+	        (int)pad->lx, (int)pad->ly, (int)pad->rx, (int)pad->ry);
+
+	btns[0] = '\0';
+	for (i = 0; i < GR33N_BTN_COUNT; i++) {
+		if (pad->held & (1u << i)) {
+			const char *nm = inputButtonName(i);
+			size_t len = strlen(nm);
+			if (bn + len + 2 >= sizeof(btns)) break;
+			if (bn) btns[bn++] = ' ';
+			memcpy(btns + bn, nm, len);
+			bn += len;
+			btns[bn] = '\0';
+		}
+	}
+	HUD_ADD(fg2, "btn %s", bn ? btns : "-");
+
+	#undef HUD_ADD
 }
 
-/*
- * Devolve so os botoes que acabaram de ser apertados.
- * O D-PAD repete depois de ~0,3 s segurando.
- */
-static u32 poll_buttons(void)
+/* El panel, con la escala y la esquina que diga el usuario.
+ *
+ * La escala no multiplica solo la letra: multiplica el alto de linea y
+ * los margenes tambien. Escalar solo el texto es como se consiguen esos
+ * paneles con las lineas pisandose unas a otras.
+ *
+ * Ya no hay "anclaje" fijo por modo. Antes el menu lo ponia arriba a la
+ * izquierda y el stream abajo a la derecha, decidido por mi. Ahora lo
+ * decide quien mira la pantalla, que para eso es su tele. */
+static void hud_draw(gr33nSurface *s, const hudLines *H)
 {
-    static u32 prev = 0;
-    static int hold = 0;
+	const u32 fg   = GR33N_RGB(0, 255, 64);
+	const u32 back = GR33N_RGB(0, 0, 0);
 
-    u32 now = read_buttons();
-    u32 pressed = now & ~prev;
+	int sc = uiHudScale();
+	int pos = uiHudPos();
+	int lh, pad, longest = 0, x, y0, bw, bh;
+	u32 i;
 
-    if ((now & K_DPAD) && (now & K_DPAD) == (prev & K_DPAD)) {
-        ++hold;
+	if (sc < 1) sc = 1;
+	if (sc > 3) sc = 3;
 
-        if (hold >= 20 && ((hold - 20) % 6) == 0)
-            pressed |= (now & K_DPAD);
-    } else {
-        hold = 0;
-    }
+	lh  = (TEXT_GLYPH_H + 4) * sc;
+	pad = 6 * sc;
 
-    prev = now;
+	for (i = 0; i < H->n; i++) {
+		int len = textWidth(sc, H->line[i]);
+		if (len > longest) longest = len;
+	}
 
-    return pressed;
+	bw = longest + pad * 2;
+	bh = (int)H->n * lh + pad * 2;
+
+	/* 72 abajo y no 24: la barra inferior del menu ocupa 48 y taparia
+	 * las ultimas lineas. */
+	switch (pos) {
+	case 1:  x = (int)s->width - 24 - bw;  y0 = 24; break;
+	case 2:  x = 24;                       y0 = (int)s->height - 72 - bh; break;
+	case 3:  x = (int)s->width - 24 - bw;  y0 = (int)s->height - 72 - bh; break;
+	default: x = 24;                       y0 = 24; break;
+	}
+
+	if (x < 8)  x = 8;
+	if (y0 < 8) y0 = 8;
+
+	gfxFillRect(s, x, y0, bw, bh, back);
+	gfxRect(s, x, y0, bw, bh, 2, fg);
+
+	for (i = 0; i < H->n; i++)
+		textDraw(s, x + pad, y0 + pad + lh * (int)i, sc,
+		         H->col[i], H->line[i]);
 }
 
-/* =====================================================
-   MAIN
-   ===================================================== */
-
-int main(void)
+/* Manda el HUD entero al PC en UN solo datagrama, con saltos de linea
+ * dentro. El servidor lo desglosa al escribirlo en el fichero. Una
+ * llamada en vez de diecisiete: menos trafico y sin riesgo de que las
+ * lineas de una misma captura lleguen entremezcladas. */
+static void hud_report(const hudLines *H)
 {
-    void *host_memory = NULL;
-    gcmContextData *context = NULL;
+	char buf[1600];
+	size_t n = 0;
+	u32 i;
 
-    NexBuffer buffers[FRAMEBUFFER_COUNT];
+	for (i = 0; i < H->n; i++) {
+		int r = snprintf(buf + n, sizeof(buf) - n, "%s%s",
+		                 i ? "\n" : "", H->line[i]);
+		if (r < 0 || (size_t)r >= sizeof(buf) - n) break;
+		n += (size_t)r;
+	}
 
-    u16 screen_width = 0;
-    u16 screen_height = 0;
+	if (n) linkLog("%s", buf);
+}
 
-    int pad_initialized = 0;
-    int callback_registered = 0;
-    int front = 0;
-    int flip_started = 0;
-    int boot_frame = 0;
-    int result = 0;
+/* --------------------------------------------------------------------- */
 
-    memset(buffers, 0, sizeof(buffers));
-    memset(&app, 0, sizeof(app));
+static int clampi(int v, int lo, int hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
 
-    app.page = PAGE_SPLASH;
-    app.previous_page = PAGE_HOME;
-    app.previous_selected = 0;
-    app.tab = 0;
-    app.focus_tabs = 0;
-    app.profile = 0;
-    app.sound = 1;
-    app.animations = 1;
-    app.fps_priority = 1;
-    app.show_help = 1;
+int main(int argc, const char *argv[])
+{
+	u64 sec = 0, nsec = 0, t0_sec = 0, t0_nsec = 0;
+	u32 frames = 0, tick = 0;
+	int profile_shown = 0;
+	int avatar_shown = 0, avatar_warned = 0;
+	int cat_asked = 0, cat_shown = 0;
+	f32 fps = 0.0f, ms = 0.0f;
+	int mx, my;
+	/* La combinacion de salida la decide Ajustes, y se lee CADA vuelta:
+	 * si fuera una constante local, apagarla no haria efecto hasta el
+	 * siguiente arranque -- y el usuario la apaga justo cuando le esta
+	 * estorbando. */
 
-    host_memory = memalign(1024 * 1024, HOST_SIZE);
+	linkFrame frame;
+	int  live = 0;
+	u64  last_frame_us = 0;
 
-    if (host_memory == NULL) {
-        result = 1;
-        goto cleanup;
-    }
+	const uiTitle *prev_title = NULL;
+	u64 last_log_us = 0;
+	u64 opening_since = 0;
+	int opening_warned = 0;
+	int session_sent = 0;
+	s32 spu_ret = 0;
+	hudLines hud;
+	phaseStats ph;
+	u64 tb0;
 
-    context = create_screen(
-        host_memory,
-        HOST_SIZE,
-        &screen_width,
-        &screen_height
-    );
+	e2eStats e2e;
+	u64 e2e_sum = 0;
+	u32 e2e_n = 0, e2e_acc_min = 0xffffffffu, e2e_acc_max = 0;
 
-    if (context == NULL) {
-        result = 2;
-        goto cleanup;
-    }
 
-    if (!create_buffer(&buffers[0],
-                       screen_width, screen_height, 0) ||
-        !create_buffer(&buffers[1],
-                       screen_width, screen_height, 1)) {
-        result = 3;
-        goto cleanup;
-    }
 
-    if (ioPadInit(7) != 0) {
-        result = 4;
-        goto cleanup;
-    }
+	memset(&frame, 0, sizeof(frame));
+	memset(&e2e, 0, sizeof(e2e));
+	memset(&ph, 0, sizeof(ph));
 
-    pad_initialized = 1;
+	tb_hz = sysGetTimebaseFrequency();
+	if (tb_hz == 0) tb_hz = 79800000ull;
 
-    if (sysUtilRegisterCallback(
-            SYSUTIL_EVENT_SLOT0,
-            system_callback,
-            NULL) != 0) {
-        result = 5;
-        goto cleanup;
-    }
+	printf("%s %s arrancando\n", GR33N_NAME, GR33N_VERSION);
 
-    callback_registered = 1;
+	/* LO PRIMERO DE TODO, como en todos los samples de PSL1GHT que tocan
+	 * SPUs. cellVdec lanza hilos de SPU por su cuenta y sin esto no hay
+	 * de donde sacarlos. Se guarda el codigo para reportarlo: si sale
+	 * distinto de cero, es el primer sospechoso de que vdecOpen no
+	 * vuelva. */
+	spu_ret = sysSpuInitialize(6, 0);
+	printf("[main] sysSpuInitialize(6,0) -> 0x%08x\n", (unsigned)spu_ret);
 
-    draw_splash(&buffers[0], 0);
+	/* LA RED VA ANTES QUE EL VIDEO, y no es un capricho de orden.
+	 *
+	 * Estaba al reves y costo un ciclo entero: abrir GR33N con la consola
+	 * puesta en 1080p salia al XMB sin una sola linea de log. Claro que no
+	 * habia log - videoInit fallaba y devolvia 1 ANTES de que existiera
+	 * el unico instrumento que tenemos para saber por que.
+	 *
+	 * El comentario de storeInit, veinte lineas mas abajo, ya decia esto
+	 * mismo con otras palabras: "detras de linkInit porque storeInit
+	 * escribe en el log lo que encuentra, y ese es justo el mensaje que
+	 * hace falta cuando esto se tuerce". Y el video, que es lo unico aqui
+	 * capaz de colgar la consola, iba delante.
+	 *
+	 * linkLog encola lo que se diga antes de que aparezca el servidor, asi
+	 * que arrancar la red primero no pierde nada: lo suelta todo en cuanto
+	 * linkUpdate encuentra al PC. */
+	if (linkInit() != 0)
+		printf("[main] sin red, seguimos igual\n");
 
-    if (!flip_to(context, 0)) {
-        result = 6;
-        goto cleanup;
-    }
+	/* CUANDO SE COMPILO ESTO, LO PRIMERO DE TODO.
+	 *
+	 * El 2026-09-03 se perdio una ronda entera analizando un log que
+	 * contradecia al codigo: el fuente, el .o y el .elf del disco eran
+	 * los nuevos, y la consola estaba ejecutando un EBOOT viejo que no
+	 * se habia reinstalado. Ni el log ni la version --que solo cambia
+	 * cuando alguien la sube a mano-- decian nada.
+	 *
+	 * Con la fecha de compilacion delante, esa pregunta se contesta en
+	 * la primera linea en vez de con arqueologia sobre las cadenas del
+	 * binario. Es la version que de verdad manda: GR33N_VERSION dice lo
+	 * que alguien escribio, esto dice lo que se ejecuta.
+	 *
+	 * CON UNA TRAMPA QUE CONVIENE SABER: __DATE__ se congela cuando se
+	 * compila ESTE fichero. Si se toca solo webrtc.c y se hace un make
+	 * incremental, main.o no se recompila y la fecha se queda vieja. Con
+	 * "make clean && make pkg" --que es como se construye aqui-- no pasa,
+	 * pero un sello que puede mentir hay que saber cuando miente. */
+	linkLog("=== %s %s  compilado " __DATE__ " " __TIME__ " ===",
+	        GR33N_NAME, GR33N_VERSION);
+	printf("[main] compilado " __DATE__ " " __TIME__ "\n");
 
-    front = 0;
-    flip_started = 1;
+	if (inputInit() != 0)
+		printf("[main] sin mando, seguimos igual\n");
 
-    while (!exit_requested) {
-        int changed = 0;
+	if (videoInit() != 0) {
+		printf("[main] videoInit fallo, abortando\n");
+		linkLog("!! videoInit fallo: GR33N se sale al XMB");
 
-        sysUtilCheckCallback();
+		/* Y ANTES DE IRSE, dar tiempo a que el log llegue.
+		 *
+		 * Sin esto, todo lo que ha dicho video.c se queda en la cola de
+		 * linkLog y muere con el proceso. Tres segundos dan de sobra para
+		 * que el descubrimiento encuentre al PC y suelte la cola: es lo
+		 * unico que separa "se sale al XMB y no se sabe por que" de
+		 * tener el motivo escrito. */
+		{
+			int i;
+			for (i = 0; i < 150; i++) {
+				linkUpdate();
+				usleep(20000);
+			}
+		}
 
-        if (exit_requested)
-            break;
+		linkShutdown();
+		return 1;
+	}
 
-        if (xmb_open) {
-            usleep(10000);
-            continue;
-        }
+	/* EL ALMACEN VA AQUI, ANTES QUE authInit.
+	 *
+	 * Estaba veinte lineas mas abajo y costo una sesion entera entenderlo:
+	 * authInit pregunta si hay un token guardado para arrancar la cadena
+	 * del perfil, y si el almacen todavia no sabe donde escribe contesta
+	 * que no. No falla, no avisa: contesta que no. Resultado, la barra
+	 * superior se quedaba en "Cargando perfil..." para siempre porque
+	 * nadie habia pedido nunca el perfil.
+	 *
+	 * Detras de linkInit porque storeInit escribe en el log lo que
+	 * encuentra, y ese es justo el mensaje que hace falta cuando esto se
+	 * tuerce. */
+	storeInit(argc > 0 && argv ? argv[0] : NULL);
 
-        if (app.page == PAGE_SPLASH) {
-            ++boot_frame;
+	if (decInit() != 0)
+		printf("[main] sin decodificador, seguimos igual\n");
+	if (tlsInit() != 0)
+		printf("[main] sin TLS, seguimos igual\n");
+	if (imgInit() != 0)
+		printf("[main] sin decodificador de PNG, seguimos igual\n");
+	if (authInit() != 0)
+		printf("[main] sin inicio de sesion, seguimos igual\n");
+	if (catInit() != 0)
+		printf("[main] sin catalogo, seguimos igual\n");
+	if (sesInit() != 0)
+		printf("[main] sin sesiones de juego, seguimos igual\n");
+	if (wrtcInit() != 0)
+		printf("[main] sin WebRTC, seguimos igual\n");
+	if (pingInit() != 0)
+		printf("[main] sin medidor de latencia, seguimos igual\n");
+	if (audInit() != 0)
+		printf("[main] sin audio, seguimos igual\n");
 
-            if (boot_frame >= BOOT_FRAMES) {
-                app.page = PAGE_PROFILE;
-                app.selected = 0;
-                changed = 1;
-            } else if ((boot_frame % 6) == 0) {
-                render_frame(context, buffers, &front,
-                             boot_frame * 100 / BOOT_FRAMES);
-            }
-        } else {
-            u32 pressed = poll_buttons();
+	/* dcbz solo es valido sobre memoria cacheada. Si la superficie acabo
+	 * en memoria local del RSX, se queda desactivado y las rutinas siguen
+	 * siendo correctas, solo que sin ese ahorro. Esto va ANTES del
+	 * benchmark para que el benchmark mida la configuracion real. */
+	copyInit(videoSurfaceInMain());
 
-            if (pressed)
-                changed = handle_input(pressed);
+	/* Una vez, al arrancar. Cuesta unos milisegundos y responde a la
+	 * pregunta que lleva dos hipotesis fallidas sin contestar. */
+	bench_memory(videoSurface(), &bench1);
 
-            if (redraw_requested) {
-                redraw_requested = 0;
-                changed = 1;
-            }
-        }
+	uiInit();
+	uiLoadSettings();   /* storeInit ya se hizo arriba, antes de authInit */
 
-        if (changed)
-            render_frame(context, buffers, &front, 100);
+	/* Primer arranque sin sesion: se abre la cuenta directamente. No se
+	 * empieza el flujo solo — se enseña la pantalla con X para seguir y
+	 * Atras para saltarla. Arrancar peticiones a Microsoft sin que nadie
+	 * las haya pedido seria pasarse. */
+	if (uiFirstRun() && !authHaveToken()) {
+		uiOpenAuth();
+		linkLog("[ui] primer arranque: abriendo la pantalla de cuenta");
+	}
 
-        usleep(16667);
-    }
+	atexit(exit_callback);
+	sysUtilRegisterCallback(SYSUTIL_EVENT_SLOT0, sysutil_callback, NULL);
 
-cleanup:
+	mx = GR33N_SURFACE_W / 2;
+	my = GR33N_SURFACE_H / 2;
 
-    if (callback_registered)
-        sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+	sysGetCurrentTime(&t0_sec, &t0_nsec);
 
-    if (pad_initialized)
-        ioPadEnd();
+	while (running) {
+		gr33nSurface *s;
+		const gr33nPad *pad;
+		const uiTitle *title;
+		u64 t;
+		int fresh = 0, remote = 0, h264 = 0, tls = 0, auth = 0;
 
-    if (context != NULL) {
-        if (flip_started)
-            wait_flip_complete();
+		sysUtilCheckCallback();
 
-        destroy_buffer(&buffers[0]);
-        destroy_buffer(&buffers[1]);
+		inputPoll();
+		pad = inputPad();
 
-        rsxFinish(context, 1);
-    }
+		linkUpdate();
 
-    if (host_memory != NULL)
-        free(host_memory);
+		{
+			u32 quit_mask = uiQuitMask();
 
-    return result;
+			if (quit_mask && (pad->held & quit_mask) == quit_mask)
+				running = 0;
+		}
+
+		/* MEDIR LAS REGIONES EN CUANTO SE SEPA CUALES SON.
+		 *
+		 * Va aqui y no dentro de auth.c porque el login no tiene por que
+		 * saber que existe un medidor de latencia; lo unico que hace
+		 * falta es ver el flanco de XC_OK. Se rearma si la sesion se
+		 * cae, para que volver a entrar vuelva a medir: la red pudo
+		 * cambiar mientras tanto. */
+		{
+			static int medido = 0;
+			const xcloudInfo *xcp = authXCloud();
+
+			if (xcp && xcp->state == XC_OK && xcp->regions_n > 0) {
+				if (!medido) { medido = 1; pingMedir(); }
+			} else {
+				medido = 0;
+			}
+		}
+
+		/* Que la interfaz sepa que hay juego ANTES de darle el mando.
+		 *
+		 * Si se pusiera despues de uiUpdate, esta vuelta todavia
+		 * trataria el juego como menu -- y una sola vuelta basta para
+		 * que Atras cierre la ficha y suelte la sesion. */
+		{
+			int hay_juego = (sesStatus()->state == SES_READY &&
+			                 decStatus()->frames_decoded > 0);
+
+			uiSetLive(hay_juego);
+
+			/* Y el mando al juego. Va aqui, con el pad recien leido y
+			 * ANTES de uiUpdate, para no meterle un fotograma de
+			 * retraso por gusto: en un stream la latencia del mando es
+			 * lo primero que se nota.
+			 *
+			 * Solo copia; el envio de verdad lo hace el hilo del
+			 * bombeo, que es el unico que puede hablar con libpeer. */
+			if (hay_juego) wrtcSesionPad(pad);
+		}
+
+		uiUpdate(pad);
+
+		/* Y si ha hecho la combinacion, se suelta la maquina. La sesion
+		 * se para AQUI y no dentro de la interfaz: ui.c no sabe de
+		 * sesiones y no tiene por que. */
+		if (uiLiveWantsExit()) {
+			linkLog(">>> salir del juego");
+			sesStop();
+		}
+
+		/* El perfil llega por su cuenta desde el hilo de sesion. Aqui
+		 * solo se mira si ha cambiado y se le pasa a la interfaz. */
+		{
+			const xblProfile *pr = authProfile();
+
+			if (pr->state == PROF_OK && !profile_shown) {
+				profile_shown = 1;
+				uiSetProfile(pr->gamertag, pr->gamerscore);
+				linkLog("[perfil] %s  %u G  (cadena en %u ms)",
+				        pr->gamertag, (unsigned)pr->gamerscore,
+				        (unsigned)pr->ms_total);
+			} else if (pr->state == PROF_FAILED && !profile_shown) {
+				profile_shown = 1;
+				linkLog("!! [perfil] %s", pr->err);
+			}
+
+			/* En cuanto xCloud da el token, se pide el catalogo. Un
+			 * pestillo mas: cada cosa llega cuando llega. */
+			{
+				const xcloudInfo *xcp = authXCloud();
+
+				if (xcp->state == XC_OK && !cat_asked) {
+					cat_asked = 1;
+					catFetch();
+				}
+			}
+
+			if (!cat_shown) {
+				const catInfo *ci = catStatus();
+
+				if (ci->state == CAT_OK) {
+					cat_shown = 1;
+					linkLog("[catalogo] %u titulos, %u jugables",
+					        (unsigned)ci->n, (unsigned)ci->entitled_n);
+				} else if (ci->state == CAT_FAILED) {
+					cat_shown = 1;
+					linkLog("!! [catalogo] %s", ci->err);
+				}
+			}
+
+			/* La foto llega despues que el resto del perfil, asi que
+			 * lleva su propio pestillo. */
+			if (pr->pic_ready && !avatar_shown) {
+				avatar_shown = 1;
+				uiSetProfilePic(authAvatar(), AVATAR_PX, AVATAR_PX);
+				linkLog("[perfil] avatar listo");
+			} else if (!avatar_shown && pr->pic_err[0] && !avatar_warned) {
+				avatar_warned = 1;
+				linkLog("!! [perfil] avatar: %s", pr->pic_err);
+			}
+		}
+
+		title  = uiActiveTitle();
+		remote = (uiGetMode() == UI_STREAM && title &&
+		          title->kind == TITLE_REMOTE);
+		h264   = (uiGetMode() == UI_STREAM && title &&
+		          title->kind == TITLE_H264);
+		tls    = (uiGetMode() == UI_STREAM && title &&
+		          title->kind == TITLE_TLS);
+		auth   = (uiGetMode() == UI_STREAM && title &&
+		          title->kind == TITLE_AUTH);
+
+		/* Entrar y salir de un titulo: el decodificador se arranca y se
+		 * para aqui, no dentro de la UI. */
+		if (title != prev_title) {
+			if (prev_title && prev_title->kind == TITLE_H264)
+				decStop();
+			if (prev_title && prev_title->kind == TITLE_AUTH)
+				authCancel();
+			if (title && title->kind == TITLE_TLS) {
+				/* El documento de descubrimiento de OpenID. No es una
+				 * URL de relleno: dentro viene la direccion del endpoint
+				 * de codigo de dispositivo, que es el siguiente paso. */
+				tlsStartGet("login.microsoftonline.com",
+				            "/consumers/v2.0/.well-known/openid-configuration");
+			}
+			if (title && title->kind == TITLE_WEBRTC) {
+				/* No bloquea: se lo lleva su propio hilo. Y hace falta
+				 * que sea asi, porque ahi dentro puede haber una
+				 * generacion de clave RSA de varios segundos y el hilo
+				 * de dibujo no se puede parar a esperarla. Lo que se ve
+				 * en pantalla mientras tanto sale de wrtcStatus(). */
+				wrtcProbe();
+			}
+			if (title && title->kind == TITLE_H264) {
+				decStart(clip_h264, (u32)(clip_h264_end - clip_h264));
+				opening_since = now_us();
+				opening_warned = 0;
+			}
+			prev_title = title;
+			linkLog(">>> %s", title ? title->id : "menu");
+		}
+
+		/* Vigilante: si cellVdec lleva demasiado sin volver, decirlo. Un
+		 * "abriendo..." eterno no es un diagnostico. */
+		if (!opening_warned && decStatus()->state == DEC_OPENING &&
+		    opening_since && now_us() - opening_since > 8000000ull) {
+			opening_warned = 1;
+			linkLog("!! cellVdec lleva 8 s sin abrir. El ultimo [dec] de "
+			        "arriba dice en que paso se quedo.");
+		}
+
+		if (remote) {
+			/* El input sale LO ANTES POSIBLE en el frame, para darle a la
+			 * respuesta el maximo de tiempo para volver antes de dibujar. */
+			linkSendInput(pad->held, pad->lx, pad->ly, pad->rx, pad->ry);
+
+			/* Mira local: misma integracion que hace el servidor, para
+			 * poder comparar. Zona muerta generosa, que los nubs de un
+			 * DS3 con anos encima no vuelven a 128 ni de broma. */
+			{
+				int dz = uiDeadzone();
+				if (pad->lx > dz || pad->lx < -dz) mx += pad->lx / 10;
+				if (pad->ly > dz || pad->ly < -dz) my += pad->ly / 10;
+			}
+			mx = clampi(mx, 40, GR33N_SURFACE_W - 40);
+			my = clampi(my, 40, GR33N_SURFACE_H - 40);
+		} else {
+			live = 0;
+		}
+
+		tb0 = __gettime();
+		s = videoSurface();          /* espera a que el RSX suelte la textura */
+		ph.surf += __gettime() - tb0;
+
+		/* La segunda toma del banco de pruebas, esta vez con la consola en
+		 * marcha: mismo codigo, mismo tamano, mismo destino, pero en medio
+		 * del bucle de dibujo en vez de en un arranque tranquilo.
+		 *
+		 * Cuesta un frame con la pantalla hecha un cuadro. Es un precio
+		 * ridiculo por dejar de discutir a base de hipotesis. */
+		if (!bench2_done && ++bench_frames >= 300) {
+			bench2_done = 1;
+			/* Anunciarse ANTES de medir. La toma anterior no aparecio en el
+			 * log y no habia forma de saber si es que no se ejecuto o es que
+			 * fallo por dentro. Una prueba que no dice "he empezado" solo
+			 * puede fallar de una forma: en silencio. */
+			linkLog("=== segunda toma del banco de pruebas, frame %u ===",
+			        (unsigned)bench_frames);
+			bench_memory(s, &bench2);
+			bench_report("en marcha", &bench2);
+		}
+
+		if (remote) {
+			/* Y el frame se recoge LO MAS TARDE POSIBLE, ya con la
+			 * superficie en la mano y justo antes de pintar. Con espera
+			 * acotada: gastar medio milisegundo aqui sale mucho mas
+			 * barato que pintar un frame de 16,6 ms de antiguedad, y el
+			 * tiempo no se pierde porque ibamos a bloquearnos en el vsync
+			 * de todas formas.
+			 *
+			 * Sin enlace vivo no se espera: un servidor muerto no puede
+			 * costar 4 ms por frame. */
+			t = now_us();
+			fresh = live ? linkWaitFrame(&frame, FRAME_WAIT_US)
+			             : linkTakeFrame(&frame);
+			if (fresh) {
+				live = 1;
+				last_frame_us = t;
+			} else if (live && t - last_frame_us > FRAME_STALE_US) {
+				live = 0;
+			}
+		}
+
+		/* Se construye SIEMPRE, aunque Debug este apagado: el log del PC
+		 * no deberia depender de un ajuste de la interfaz. */
+		tb0 = __gettime();
+		hud_build(&hud, s, pad, fps, ms, &e2e, live, &ph);
+		ph.hud += __gettime() - tb0;
+
+		tb0 = __gettime();
+
+		/* JUEGO EN VIVO: lo primero de todo, y fuera del reparto por
+		 * titulo.
+		 *
+		 * Una sesion de xCloud no se abre desde la biblioteca como los
+		 * titulos de prueba: se pide desde la ficha del juego y la
+		 * interfaz sigue en el menu enseñando el estado. Cuando empieza
+		 * a haber imagen decodificada, esa imagen manda sobre todo lo
+		 * demas.
+		 *
+		 * La condicion es "hay sesion Y hay imagen", no una de las dos:
+		 * SES_READY llega antes de que exista video, y el decodificador
+		 * tambien lo usa el clip empotrado. Las dos juntas solo se dan
+		 * aqui.
+		 *
+		 * Y la segunda mitad es frames_DECODED, no frames_SHOWN. La
+		 * primera version ponia shown, y eso no puede cumplirse nunca:
+		 * shown lo incrementa decTakePicture() al pintar, o sea que la
+		 * condicion pedia haber pintado ya para dejar pintar. Una guarda
+		 * que depende de lo que guarda no es una guarda: es un candado
+		 * con la llave dentro.
+		 *
+		 * decoded lo pone el hilo del decodificador cuando cellVdec
+		 * suelta una imagen, sin depender de que nadie la mire, que es
+		 * justo la senal que hacia falta. */
+		if (sesStatus()->state == SES_READY &&
+		    decStatus()->frames_decoded > 0) {
+			decTakePicture(s);
+			uiDrawStreamHint(s);
+		} else if (uiGetMode() == UI_STREAM) {
+			if (remote) {
+				if (live) draw_frame(s, &frame);
+				else      draw_pattern(s, tick);
+				draw_marker(s, mx, my, pad);
+			} else if (auth) {
+				const authInfo *a = authStatus();
+
+				/* X arranca o reintenta; O cancela mientras espera. La
+				 * UI no toca el flujo por dentro: solo pide y cancela. */
+				if ((pad->pressed & uiBtnOk()) &&
+				    (a->state == AUTH_IDLE || a->state == AUTH_FAILED))
+					authStart();
+				if ((pad->pressed & uiBtnBack()) && a->state == AUTH_WAITING)
+					authCancel();
+
+				draw_auth_screen(s);
+			} else if (tls) {
+				draw_tls_screen(s);
+			} else if (h264) {
+				const decInfo *d = decStatus();
+
+				if (d->state == DEC_FAILED) {
+					draw_dec_message(s, GR33N_RGB(255, 80, 80),
+					                 "cellVdec fallo", d->err);
+				} else if (!decTakePicture(s) && d->frames_shown == 0) {
+					/* Sin imagen todavia. Si ya hubo alguna, se deja la
+					 * anterior en pantalla y punto. */
+					draw_dec_message(s, GR33N_RGB(255, 140, 0),
+					                 d->state == DEC_OPENING
+					                     ? "Abriendo cellVdec..."
+					                     : "Decodificando...",
+					                 "Inicializando SPUs, troceando el "
+					                 "stream y arrancando la secuencia. "
+					                 "Todo esto va en su propio hilo: si "
+					                 "se atasca, la interfaz sigue viva.");
+				}
+			} else {
+				draw_pattern(s, tick);
+			}
+			uiDrawStreamHint(s);
+			ph.cont += __gettime() - tb0;
+
+			tb0 = __gettime();
+			if (uiDebug()) hud_draw(s, &hud);
+			ph.hud += __gettime() - tb0;
+		} else {
+			uiDraw(s);
+			ph.cont += __gettime() - tb0;
+
+			/* En el menu el panel se va abajo a la derecha, que arriba a
+			 * la izquierda tapa las pestanas y la lista. */
+			tb0 = __gettime();
+			if (uiDebug()) hud_draw(s, &hud);
+			ph.hud += __gettime() - tb0;
+		}
+
+		tb0 = __gettime();
+		videoPresent();
+		ph.flip += __gettime() - tb0;
+		phase_tick(&ph);
+
+		/* Latencia extremo a extremo: del instante en que mandamos el
+		 * input al instante en que el frame que lo refleja queda
+		 * entregado al RSX. NO incluye el frame de vsync que falta para
+		 * que salga por HDMI ni el retardo del panel: eso es un frame mas
+		 * (16,6 ms) y lo que anada la tele. */
+		if (fresh && frame.t_input_us) {
+			u64 nowv = now_us();
+			if (nowv > frame.t_input_us) {
+				u64 d = nowv - frame.t_input_us;
+				if (d < 1000000ull) {
+					e2e.last = (u32)d;
+					e2e.valid = 1;
+					e2e_sum += d;
+					e2e_n++;
+					if ((u32)d < e2e_acc_min) e2e_acc_min = (u32)d;
+					if ((u32)d > e2e_acc_max) e2e_acc_max = (u32)d;
+
+					if (e2e_n >= E2E_WINDOW) {
+						e2e.avg = (u32)(e2e_sum / e2e_n);
+						e2e.min = e2e_acc_min;
+						e2e.max = e2e_acc_max;
+						e2e_sum = 0;
+						e2e_n = 0;
+						e2e_acc_min = 0xffffffffu;
+						e2e_acc_max = 0;
+					}
+				}
+			}
+		}
+
+		tick++;
+		frames++;
+
+		/* Latido al log remoto cada 2 s. Por TIEMPO, no por frames: con
+		 * el fps variable, contar frames da un intervalo que cambia solo y
+		 * las medidas dejan de ser comparables entre sesiones.
+		 *
+		 * Se manda el HUD ENTERO, tal cual. Sesion de hardware completa
+		 * legible desde el PC sin fotografiar un televisor. */
+		{
+			u64 nowv = now_us();
+			if (nowv - last_log_us > 2000000ull) {
+				const decInfo *d = decStatus();
+
+				last_log_us = nowv;
+
+				/* Cabecera de sesion, una vez, cuando hay enlace. Deja
+				 * el entorno escrito al principio del fichero de log. */
+				if (!session_sent && linkStatus()->state == LINK_UP) {
+					session_sent = 1;
+					linkLog("=== %s %s | display %ux%u | superficie %s | "
+					        "copia %s | almacen %s | "
+					        "sysSpuInitialize 0x%08x ===",
+					        GR33N_NAME, GR33N_VERSION,
+					        (unsigned)videoDisplayWidth(),
+					        (unsigned)videoDisplayHeight(),
+					        videoSurfaceInMain() ? "MEMORIA PRINCIPAL"
+					                             : "memoria local RSX",
+					        copyMode(),
+					        storePath()[0] ? storePath() : "NINGUNO",
+					        (unsigned)spu_ret);
+
+					bench_report("arranque", &bench1);
+				}
+
+				linkLog("--- %s ---", title ? title->id : "menu");
+				hud_report(&hud);
+
+				if (d->state == DEC_FAILED)
+					linkLog("!! vdec ERROR: %s", d->err);
+			}
+		}
+
+		sysGetCurrentTime(&sec, &nsec);
+		{
+			f64 dt = (f64)(sec - t0_sec) +
+			         ((f64)nsec - (f64)t0_nsec) / 1000000000.0;
+			if (dt >= 0.5) {
+				fps = (f32)((f64)frames / dt);
+				ms  = (fps > 0.0f) ? (1000.0f / fps) : 0.0f;
+				frames = 0;
+				t0_sec = sec;
+				t0_nsec = nsec;
+			}
+		}
+	}
+
+	printf("[main] saliendo\n");
+	uiSaveSettings();
+	/* authShutdown primero: el hilo de sesion puede estar decodificando un
+	 * avatar justo ahora. Cerrar el decodificador debajo de el seria la
+	 * misma carrera que ya nos costo un 0x80610102 con cellVdec. */
+	/* sesShutdown LO PRIMERO de los tres, y no por orden alfabetico: si
+	 * hay una sesion abierta, hay una maquina reservada en un centro de
+	 * datos de Microsoft contra la cuota de esta cuenta. Soltarla es lo
+	 * unico de todo el apagado que le importa a alguien de fuera. */
+	/* wrtcShutdown antes que sesShutdown: el hilo de WebRTC no toca la
+	 * sesion, pero puede estar dentro de una generacion de clave RSA de
+	 * varios segundos, y es mejor esperarlo mientras todo lo demas sigue
+	 * en pie que dejarlo corriendo debajo de un apagado a medias. */
+	audShutdown();
+	pingShutdown();
+	wrtcShutdown();
+	sesShutdown();
+	catShutdown();
+	authShutdown();
+	imgShutdown();
+	tlsShutdown();
+	linkLog("GR33N saliendo");
+	decShutdown();
+	linkShutdown();
+	inputShutdown();
+
+	return 0;
 }
