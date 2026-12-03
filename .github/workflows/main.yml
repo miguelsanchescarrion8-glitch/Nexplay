@@ -9,14 +9,27 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-
-    # Imagem Docker com PS3DEV + PSL1GHT ja compilados.
     container:
       image: ps3dev/ps3dev:latest
 
     steps:
       - name: Baixar o codigo
         uses: actions/checkout@v4
+
+      - name: Preparar Python e aplicar NexPlay v0.04
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null 2>&1; then
+              apt-get update
+              apt-get install -y python3
+            elif command -v apk >/dev/null 2>&1; then
+              apk add --no-cache python3
+            else
+              echo "Python 3 nao encontrado e nao ha gerenciador de pacotes suportado."
+              exit 1
+            fi
+          fi
+          python3 apply_nexplay_v04.py
 
       - name: Mostrar ambiente
         run: |
@@ -40,7 +53,6 @@ jobs:
       - name: Enviar PKG como artefato
         uses: actions/upload-artifact@v4
         with:
-          name: NexPlay-v0.03-PKG
-          path: |
-            ./*.pkg
+          name: NexPlay-v0.04-PKG
+          path: ./*.pkg
           if-no-files-found: error
