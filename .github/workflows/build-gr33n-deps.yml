@@ -1,0 +1,25 @@
+
+name: Build NexPlay dependencies
+
+on:
+  workflow_dispatch:
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout NexPlay
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make gcc g++ autoconf automake libtool pkg-config patch wget
+
+      - name: Check PS3 toolchain
+        run: |
+          if [ -z "${PS3DEV:-}" ]; then
+            echo "PS3DEV toolchain is not configured."
+            echo "Dependency compilation cannot start yet."
+            exit 1
+          fi
